@@ -1,0 +1,27 @@
+name: Aegis Desk 24/7 Trading Tick
+
+on:
+  schedule:
+    # Runs every 10 minutes, 24/7 (free on GitHub Actions)
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Aegis Desk scan & order cycle
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "Set repository secret APP_URL (e.g. https://your-app.vercel.app) first."
+            exit 0
+          fi
+          URL="${APP_URL%/}/api/cron/tick"
+          if [ -n "$CRON_SECRET" ]; then
+            curl -fsSL -X POST -H "Authorization: Bearer $CRON_SECRET" "$URL"
+          else
+            curl -fsSL -X POST "$URL"
+          fi

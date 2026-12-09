@@ -74,22 +74,35 @@ export function App() {
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let wsConnected = false;
 
-    fetch('/api/state')
-      .then((r) => r.json())
-      .then((data: DeskState) => {
-        setState(data);
-        if (data.markets.length > 0) {
-          setSelectedSymbol((prev) =>
-            data.markets.some((m) => m.symbol === prev) ? prev : data.markets[0].symbol
-          );
-        }
-      })
-      .catch(() => setErrorBanner('無法連接後端引擎，請確認 API Server 已啟動。'));
+    const loadState = () =>
+      fetch('/api/state')
+        .then((r) => r.json())
+        .then((data: DeskState) => {
+          setState(data);
+          setErrorBanner(null);
+          if (data.markets.length > 0) {
+            setSelectedSymbol((prev) =>
+              data.markets.some((m) => m.symbol === prev) ? prev : data.markets[0].symbol
+            );
+          }
+        })
+        .catch(() => setErrorBanner('無法連接後端引擎，請確認 API Server 已啟動。'));
+
+    void loadState();
+
+    // Use WebSocket on local/custom-server hosts; cleanly poll on Vercel serverless
+    const isLocalHost =
+      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
 
     const connect = () => {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      ws.onopen = () => {
+        wsConnected = true;
+      };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data) as { type: string; payload: DeskState };
@@ -102,13 +115,21 @@ export function App() {
         }
       };
       ws.onclose = () => {
-        reconnectTimer = window.setTimeout(connect, 3000);
+        wsConnected = false;
+        if (isLocalHost) {
+          reconnectTimer = window.setTimeout(connect, 3000);
+        }
       };
     };
 
-    connect();
+    if (isLocalHost) connect();
+    pollTimer = window.setInterval(() => {
+      if (!wsConnected) void loadState();
+    }, 15_000);
+
     return () => {
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
       ws?.close();
     };
   }, []);

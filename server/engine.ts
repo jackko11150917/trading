@@ -21,6 +21,7 @@ import { runBacktest } from './backtest.js';
 import { createBroker } from './broker.js';
 import { fetchAllMarkets, getCachedCandles } from './marketFeed.js';
 import { fetchLiveNews } from './newsFeed.js';
+import { isCloudStorageEnabled, loadStateAsync, loadStateSync, saveStateAsync, saveStateSync } from './storage.js';
 import {
   evaluateStrategy,
   momentumExit,
@@ -218,32 +219,51 @@ export class TradingEngine {
     this.state.llmProvider = llmProvider;
   }
 
-  private loadState(): DeskState {
-    try {
-      if (fs.existsSync(STATE_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as DeskState;
-        if (parsed?.schemaVersion === SCHEMA_VERSION && parsed.books) {
-          parsed.riskConfig = { ...DEFAULT_RISK_CONFIG, ...parsed.riskConfig };
-          parsed.markets = [];
-          if (parsed.backtest?.status === 'running') parsed.backtest = null;
-          return parsed;
-        }
-      }
-    } catch {
-      // fall back to fresh state
+  private hydrate(parsed: DeskState | null): DeskState {
+    if (parsed?.schemaVersion === SCHEMA_VERSION && parsed.books) {
+      parsed.riskConfig = { ...DEFAULT_RISK_CONFIG, ...parsed.riskConfig };
+      if (parsed.backtest?.status === 'running') parsed.backtest = null;
+      return parsed;
     }
     return createInitialState();
   }
 
+  private loadState(): DeskState {
+    const parsed = loadStateSync();
+    const state = this.hydrate(parsed);
+    if (!isCloudStorageEnabled()) state.markets = [];
+    return state;
+  }
+
   private saveState() {
-    try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = `${STATE_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.state), 'utf-8');
-      fs.renameSync(tmp, STATE_FILE);
-    } catch {
-      // non-fatal
+    if (!isCloudStorageEnabled()) {
+      saveStateSync(this.state);
     }
+  }
+
+  async syncFromStorage(): Promise<void> {
+    if (!isCloudStorageEnabled()) return;
+    const parsed = await loadStateAsync();
+    if (parsed?.schemaVersion === SCHEMA_VERSION && parsed.books) {
+      this.state = this.hydrate(parsed);
+      this.refreshLlmFlags();
+    }
+  }
+
+  async persistNow(): Promise<void> {
+    await saveStateAsync(this.state);
+  }
+
+  async runCronTick(): Promise<DeskState> {
+    await this.syncFromStorage();
+    const bt = this.state.backtest;
+    const stale = !bt || bt.status !== 'done' || Date.now() - new Date(bt.ranAt).getTime() > 12 * 60 * 60 * 1000;
+    if (stale) {
+      await this.runBacktestNow(bt?.range ?? '2y');
+    }
+    await this.runCycle(false);
+    await this.persistNow();
+    return this.state;
   }
 
   private emit() {
