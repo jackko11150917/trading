@@ -1,0 +1,276 @@
+import { useEffect, useRef } from 'react';
+import {
+  ColorType,
+  createChart,
+  type IChartApi,
+  type Time,
+} from 'lightweight-charts';
+import type { Candle, EquityPoint, PositionSide } from '../../shared/types';
+
+export function EquityChart({ data }: { data: EquityPoint[] }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+
+  useEffect(() => {
+    if (!containerRef.current) return;
+    const chart = createChart(containerRef.current, {
+      layout: {
+        background: { type: ColorType.Solid, color: '#0d1118' },
+        textColor: '#7f8ea3',
+        fontFamily: 'JetBrains Mono, monospace',
+        fontSize: 10,
+      },
+      grid: {
+        vertLines: { color: '#141b27' },
+        horzLines: { color: '#141b27' },
+      },
+      rightPriceScale: {
+        borderColor: '#1b2434',
+      },
+      timeScale: {
+        borderColor: '#1b2434',
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      width: containerRef.current.clientWidth,
+      height: 168,
+    });
+
+    const series = chart.addAreaSeries({
+      lineColor: '#38bdf8',
+      topColor: 'rgba(56, 189, 248, 0.28)',
+      bottomColor: 'rgba(56, 189, 248, 0.01)',
+      lineWidth: 2,
+    });
+
+    const deduped = new Map<number, number>();
+    for (const pt of data) {
+      deduped.set(pt.time, pt.equity);
+    }
+    const formatted = Array.from(deduped.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([time, value]) => ({ time: time as Time, value }));
+
+    if (formatted.length > 0) {
+      series.setData(formatted);
+      chart.timeScale().fitContent();
+    }
+
+    chartRef.current = chart;
+
+    const ro = new ResizeObserver(() => {
+      if (containerRef.current) {
+        chart.applyOptions({ width: containerRef.current.clientWidth });
+      }
+    });
+    ro.observe(containerRef.current);
+
+    return () => {
+      ro.disconnect();
+      chart.remove();
+      chartRef.current = null;
+    };
+  }, [data]);
+
+  return <div ref={containerRef} style={{ width: '100%', height: 168 }} />;
+}
+
+export function CandleChart({
+  candles,
+  positionSide,
+  entryPrice,
+  stopLossPrice,
+  takeProfitPrice,
+  supportZoneLow,
+  supportZoneHigh,
+  breakevenLocked,
+  smcZoneLow,
+  smcZoneHigh,
+  smcSweepLow,
+  smcBias,
+}: {
+  candles: Candle[];
+  positionSide?: PositionSide;
+  entryPrice?: number;
+  stopLossPrice?: number;
+  takeProfitPrice?: number;
+  supportZoneLow?: number | null;
+  supportZoneHigh?: number | null;
+  breakevenLocked?: boolean;
+  smcZoneLow?: number | null;
+  smcZoneHigh?: number | null;
+  smcSweepLow?: number | null;
+  smcBias?: 'bullish' | 'bearish' | 'neutral';
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!containerRef.current) return;
+    const chart = createChart(containerRef.current, {
+      layout: {
+        background: { type: ColorType.Solid, color: '#0d1118' },
+        textColor: '#7f8ea3',
+        fontFamily: 'JetBrains Mono, monospace',
+        fontSize: 10,
+      },
+      grid: {
+        vertLines: { color: '#141b27' },
+        horzLines: { color: '#141b27' },
+      },
+      rightPriceScale: {
+        borderColor: '#1b2434',
+      },
+      timeScale: {
+        borderColor: '#1b2434',
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      width: containerRef.current.clientWidth,
+      height: 270,
+    });
+
+    const series = chart.addCandlestickSeries({
+      upColor: '#10b981',
+      downColor: '#ef4444',
+      borderVisible: false,
+      wickUpColor: '#10b981',
+      wickDownColor: '#ef4444',
+    });
+
+    const deduped = new Map<number, Candle>();
+    for (const c of candles) {
+      deduped.set(c.time, c);
+    }
+    const sorted = Array.from(deduped.values())
+      .sort((a, b) => a.time - b.time)
+      .map((c) => ({
+        time: c.time as Time,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      }));
+
+    if (sorted.length > 0) {
+      series.setData(sorted);
+      if (supportZoneHigh && supportZoneLow) {
+        series.createPriceLine({
+          price: supportZoneHigh,
+          color: 'rgba(245, 158, 11, 0.55)',
+          lineWidth: 1,
+          lineStyle: 3,
+          axisLabelVisible: false,
+          title: '支撐上緣',
+        });
+        series.createPriceLine({
+          price: supportZoneLow,
+          color: 'rgba(245, 158, 11, 0.55)',
+          lineWidth: 1,
+          lineStyle: 3,
+          axisLabelVisible: true,
+          title: '支撐區',
+        });
+      }
+      if (smcZoneLow && smcZoneHigh) {
+        series.createPriceLine({
+          price: smcZoneHigh,
+          color: 'rgba(167, 139, 250, 0.7)',
+          lineWidth: 1,
+          lineStyle: 3,
+          axisLabelVisible: false,
+          title: 'FVG/OB',
+        });
+        series.createPriceLine({
+          price: smcZoneLow,
+          color: 'rgba(167, 139, 250, 0.7)',
+          lineWidth: 1,
+          lineStyle: 3,
+          axisLabelVisible: true,
+          title: 'SMC 區',
+        });
+      }
+      if (smcSweepLow) {
+        series.createPriceLine({
+          price: smcSweepLow,
+          color: smcBias === 'bearish' ? 'rgba(244, 63, 94, 0.8)' : 'rgba(244, 114, 182, 0.75)',
+          lineWidth: 1,
+          lineStyle: 1,
+          axisLabelVisible: true,
+          title: smcBias === 'bearish' ? 'Sweep High' : smcBias === 'bullish' ? 'Sweep Low' : 'Sweep',
+        });
+      }
+      if (entryPrice) {
+        series.createPriceLine({
+          price: entryPrice,
+          color: positionSide === 'SHORT' ? '#fb7185' : '#38bdf8',
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: positionSide ? `${positionSide} ENTRY` : 'ENTRY',
+        });
+      }
+      if (stopLossPrice) {
+        series.createPriceLine({
+          price: stopLossPrice,
+          color: breakevenLocked ? '#a78bfa' : '#ef4444',
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: breakevenLocked ? 'BE LOCK' : 'SL',
+        });
+      }
+      if (takeProfitPrice) {
+        series.createPriceLine({
+          price: takeProfitPrice,
+          color: '#10b981',
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: 'TP',
+        });
+      }
+      chart.timeScale().fitContent();
+    }
+
+    const ro = new ResizeObserver(() => {
+      if (containerRef.current) {
+        chart.applyOptions({ width: containerRef.current.clientWidth });
+      }
+    });
+    ro.observe(containerRef.current);
+
+    return () => {
+      ro.disconnect();
+      chart.remove();
+    };
+  }, [candles, positionSide, entryPrice, stopLossPrice, takeProfitPrice, supportZoneLow, supportZoneHigh, breakevenLocked, smcZoneLow, smcZoneHigh, smcSweepLow, smcBias]);
+
+  return <div ref={containerRef} style={{ width: '100%', height: 270 }} />;
+}
+
+export function Sparkline({ points, positive }: { points: number[]; positive: boolean }) {
+  if (points.length < 2) return null;
+  const min = Math.min(...points);
+  const max = Math.max(...points);
+  const span = max - min || 1;
+  const w = 64;
+  const h = 20;
+  const coords = points
+    .map((p, i) => {
+      const x = (i / (points.length - 1)) * w;
+      const y = h - ((p - min) / span) * (h - 4) - 2;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`}>
+      <polyline
+        fill="none"
+        stroke={positive ? '#10b981' : '#ef4444'}
+        strokeWidth="1.5"
+        points={coords}
+      />
+    </svg>
+  );
+}

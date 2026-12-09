@@ -1,0 +1,268 @@
+import { FlaskConical, RefreshCw, Trophy } from 'lucide-react';
+import type { AutoStrategy, BacktestRange, DeskState } from '../../shared/types';
+import { AUTO_STRATEGIES, STRATEGY_LABELS } from '../../shared/types';
+import { Sparkline } from './Charts';
+
+function pct(n: number, digits = 2): string {
+  return `${n >= 0 ? '+' : ''}${n.toFixed(digits)}%`;
+}
+
+function money(n: number): string {
+  return `${n >= 0 ? '+' : '-'}$${Math.abs(n).toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+}
+
+function dateOnly(iso: string | null): string {
+  return iso ? iso.slice(0, 10) : '—';
+}
+
+export function Leaderboard({
+  state,
+  onRunBacktest,
+}: {
+  state: DeskState;
+  onRunBacktest: (range?: BacktestRange) => void;
+}) {
+  const bt = state.backtest;
+  const activeRange: BacktestRange = bt?.range ?? '2y';
+  const running = bt?.status === 'running';
+  const results = bt?.results ?? {};
+
+  const rows = [...AUTO_STRATEGIES].sort((a, b) => {
+    const ra = results[a];
+    const rb = results[b];
+    if (ra && rb) return rb.netPnl - ra.netPnl;
+    return state.books[b].totalPnl - state.books[a].totalPnl;
+  });
+
+  const qualified = (s: AutoStrategy) => {
+    const r = results[s];
+    return Boolean(
+      r &&
+        r.trades >= 15 &&
+        r.profitFactor >= 1.2 &&
+        r.netPnl > 0 &&
+        (r.oosTrades < 5 || (r.oosProfitFactor >= 1.05 && r.oosNetPnlPct > 0))
+    );
+  };
+  const qualifiedList = AUTO_STRATEGIES.filter(qualified);
+  const anyQualified = qualifiedList.length > 0;
+  const allQualified = qualifiedList.length === AUTO_STRATEGIES.length;
+
+  const periodDays =
+    bt?.periodFrom && bt?.periodTo
+      ? Math.max(1, (new Date(bt.periodTo).getTime() - new Date(bt.periodFrom).getTime()) / 86_400_000)
+      : 175;
+
+  const timeframes = Array.from(
+    new Set(
+      AUTO_STRATEGIES.map((s) => results[s]?.timeframe)
+        .filter((tf): tf is NonNullable<typeof tf> => Boolean(tf))
+        .map((tf) => tf.toUpperCase())
+    )
+  );
+  const tfSummary = timeframes.length > 0 ? timeframes.join('/') : '4H/1D';
+
+  return (
+    <section className="panel col-12">
+      <div className="panel-header">
+        <div className="panel-title">
+          <Trophy size={14} className="text-amber" />
+          策略擂台：邊個策略真係賺錢（IS ＋ OOS 雙向驗證）
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span className="mono text-muted" style={{ fontSize: 11 }}>
+            {bt?.status === 'done'
+              ? `回測 ${dateOnly(bt.periodFrom)} → ${dateOnly(bt.periodTo)} · ${bt.symbolsTested} 個市場 · ${bt.barsTested.toLocaleString()} 根 ${tfSummary} K`
+              : running
+                ? '回測中：下載歷史 K 線並回放 4 個雙向策略…'
+                : bt?.status === 'error'
+                  ? `回測失敗：${bt.error}`
+                  : '未有回測'}
+          </span>
+          <div className="tab-group">
+            {(['6m', '1y', '2y'] as const).map((r) => (
+              <button
+                key={r}
+                className={`tab-btn mono ${activeRange === r ? 'active' : ''}`}
+                disabled={running}
+                onClick={() => onRunBacktest(r)}
+              >
+                {r.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <button className="btn btn-sm" disabled={running} onClick={() => onRunBacktest(activeRange)}>
+            {running ? <RefreshCw size={12} className="spin" /> : <FlaskConical size={12} />}
+            {running ? '回測中…' : '重新回測'}
+          </button>
+        </div>
+      </div>
+
+      {bt?.status === 'done' && !anyQualified && (
+        <div className="verdict verdict-bad">
+          回測結論：雙向回測（LONG＋SHORT）中暫未有策略通過 IS＋OOS 資格審核（需交易 ≥ 15、PF ≥ 1.20、淨賺且樣本外 OOS PF ≥ 1.05 及正回報）。
+          {state.riskConfig.autoDisableLosers
+            ? '已開「自動暫停未通過 IS+OOS 回測嘅策略」，系統唔會再開新倉。'
+            : '而家仍然用模擬盤繼續測試，未有任何策略合資格用真錢。'}
+        </div>
+      )}
+      {bt?.status === 'done' && anyQualified && (
+        <div className="verdict verdict-good">
+          雙向 LONG＋SHORT 驗證通過（總交易 ≥ 15、PF ≥ 1.20 且樣本外 OOS PF ≥ 1.05 及正回報）：
+          <strong>{qualifiedList.map((s) => STRATEGY_LABELS[s]).join('、')}</strong>
+          {allQualified
+            ? '（全部 4 個策略均通過 IS＋OOS 雙重驗證）。'
+            : `。其餘策略${state.riskConfig.autoDisableLosers ? '已自動暫停開新倉' : '只建議繼續模擬'}。`}
+        </div>
+      )}
+
+      <div className="table-wrap" style={{ maxHeight: 'none' }}>
+        <table className="leaderboard-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>策略</th>
+              <th>狀態</th>
+              <th className="th-group">週期</th>
+              <th>交易</th>
+              <th>日均</th>
+              <th>多/空</th>
+              <th>勝率</th>
+              <th>PF</th>
+              <th>淨回報</th>
+              <th>最大回撤</th>
+              <th className="th-group">樣本外 OOS PF</th>
+              <th>樣本外 OOS 回報</th>
+              <th>回測曲線</th>
+              <th className="th-group">模擬實盤：淨值</th>
+              <th>回報</th>
+              <th>交易 / 勝率</th>
+              <th>持倉</th>
+            </tr>
+          </thead>
+          <tbody className="mono">
+            {rows.map((s, idx) => {
+              const r = results[s];
+              const book = state.books[s];
+              const ok = qualified(s);
+              const status = !book.enabled
+                ? { cls: 'chip-off', text: '已關閉' }
+                : book.autoPaused
+                  ? { cls: 'chip-warn', text: '自動暫停' }
+                  : { cls: 'chip-on', text: '運行中' };
+              const hasOos = Boolean(r && r.oosTrades > 0);
+              return (
+                <tr key={s} className={idx === 0 && ok ? 'row-leader' : ''}>
+                  <td className="text-muted">{idx + 1}</td>
+                  <td>
+                    <span className={`strat-badge strat-${s}`}>{STRATEGY_LABELS[s]}</span>
+                    {r && (
+                      <span className={`qual ${ok ? 'qual-ok' : 'qual-bad'}`}>{ok ? '合資格' : '未合格'}</span>
+                    )}
+                  </td>
+                  <td>
+                    <span className={`chip ${status.cls}`} title={book.pauseReason ?? ''}>
+                      {status.text}
+                    </span>
+                  </td>
+                  <td className="td-group">
+                    {r ? <span className="tf-badge">{r.timeframe.toUpperCase()}</span> : '—'}
+                  </td>
+                  <td>{r ? r.trades : '—'}</td>
+                  <td
+                    title={
+                      r
+                        ? `每週約 ${((r.tradesPerDay ?? r.trades / periodDays) * 7).toFixed(1)} 單 · 平均持倉 ${
+                            r.timeframe === '1d'
+                              ? `${r.avgHoldBars}d`
+                              : r.timeframe === '4h'
+                                ? `${(r.avgHoldBars * 4).toFixed(0)}h`
+                                : r.timeframe === '1h'
+                                  ? `${r.avgHoldBars}h`
+                                  : `${(r.avgHoldBars * 0.25).toFixed(1)}h`
+                          }`
+                        : ''
+                    }
+                  >
+                    {r ? `${(r.tradesPerDay ?? r.trades / periodDays).toFixed(2)}/日` : '—'}
+                  </td>
+                  <td title={r ? `做多 ${r.longTrades} 筆 / 做空 ${r.shortTrades} 筆` : ''}>
+                    {r ? (
+                      <>
+                        <span className="text-green">{r.longTrades}</span>
+                        <span className="text-muted">/</span>
+                        <span className="text-short">{r.shortTrades}</span>
+                      </>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                  <td>{r ? `${r.winRate}%` : '—'}</td>
+                  <td
+                    className={
+                      r
+                        ? r.profitFactor >= 1.2
+                          ? 'text-green'
+                          : r.profitFactor >= 1
+                            ? 'text-amber'
+                            : 'text-red'
+                        : ''
+                    }
+                  >
+                    {r ? r.profitFactor.toFixed(2) : '—'}
+                  </td>
+                  <td className={r ? (r.netPnl >= 0 ? 'text-green' : 'text-red') : ''} style={{ fontWeight: 700 }}>
+                    {r ? pct(r.netPnlPct) : '—'}
+                  </td>
+                  <td className="text-red">{r ? `-${r.maxDrawdownPct}%` : '—'}</td>
+                  <td
+                    className={`td-group ${
+                      hasOos && r
+                        ? r.oosProfitFactor >= 1.05
+                          ? 'text-green'
+                          : 'text-red'
+                        : 'text-muted'
+                    }`}
+                    title={r ? `OOS ${r.oosTrades} 筆 · 勝率 ${r.oosWinRate}%` : ''}
+                  >
+                    {hasOos && r ? r.oosProfitFactor.toFixed(2) : '—'}
+                  </td>
+                  <td
+                    className={
+                      hasOos && r
+                        ? r.oosNetPnlPct > 0
+                          ? 'text-green'
+                          : 'text-red'
+                        : 'text-muted'
+                    }
+                    style={{ fontWeight: hasOos ? 700 : 400 }}
+                    title={r ? `OOS ${r.oosTrades} 筆 · 勝率 ${r.oosWinRate}%` : ''}
+                  >
+                    {hasOos && r ? pct(r.oosNetPnlPct) : '—'}
+                  </td>
+                  <td>{r && r.curve.length > 1 ? <Sparkline points={r.curve} positive={r.netPnl >= 0} /> : '—'}</td>
+                  <td className="td-group">${book.equity.toLocaleString('en-US', { maximumFractionDigits: 0 })}</td>
+                  <td className={book.totalPnl >= 0 ? 'text-green' : 'text-red'}>
+                    {money(book.totalPnl)} ({pct(book.totalPnlPct)})
+                  </td>
+                  <td>
+                    {book.trades} / {book.trades ? `${book.winRate}%` : '—'}
+                  </td>
+                  <td>{book.openPositions}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {bt?.status === 'done' && (
+        <div className="bt-notes">
+          {bt.notes.map((n) => (
+            <div key={n}>· {n}</div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
