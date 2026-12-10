@@ -179,7 +179,9 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
   const stop = isLong ? price - STOP_ATR * atr : price + STOP_ATR * atr;
   const risk = Math.abs(price - stop);
   const stopPct = risk / price;
-  const target = isLong ? price + TARGET_R * risk : price - TARGET_R * risk;
+  const target = isLong
+    ? price + TARGET_R * risk
+    : Math.max(price * 0.25, price - TARGET_R * risk);
   const trailDist = TRAIL_ATR * atr;
   const trailActivatePrice = isLong ? price + TRAIL_ACT_R * risk : price - TRAIL_ACT_R * risk;
 

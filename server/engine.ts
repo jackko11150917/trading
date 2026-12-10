@@ -23,12 +23,14 @@ import { fetchAllMarkets, getCachedCandles } from './marketFeed.js';
 import { fetchLiveNews } from './newsFeed.js';
 import { isCloudStorageEnabled, loadStateAsync, loadStateSync, saveStateAsync, saveStateSync } from './storage.js';
 import {
+  STRATEGY_TIMEFRAME,
   evaluateStrategy,
   momentumExit,
   stepExit,
   type EntrySignal,
   type StrategyContext,
 } from './strategies.js';
+import { WATCHLIST } from './watchlist.js';
 
 const SCHEMA_VERSION = 4;
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -257,7 +259,11 @@ export class TradingEngine {
   async runCronTick(): Promise<DeskState> {
     await this.syncFromStorage();
     const bt = this.state.backtest;
-    const stale = !bt || bt.status !== 'done' || Date.now() - new Date(bt.ranAt).getTime() > 12 * 60 * 60 * 1000;
+    const stale =
+      !bt ||
+      bt.status !== 'done' ||
+      bt.symbolsTested !== WATCHLIST.length ||
+      Date.now() - new Date(bt.ranAt).getTime() > 12 * 60 * 60 * 1000;
     if (stale) {
       await this.runBacktestNow(bt?.range ?? '2y');
     }
@@ -525,7 +531,13 @@ export class TradingEngine {
     const book = this.state.books[signal.strategy];
     const price = market.price;
     const side = signal.side;
-    const stopPct = side === 'LONG' ? (price - signal.stop) / price : (signal.stop - price) / price;
+    const isLong = side === 'LONG';
+    if (isLong) {
+      if (!(price > signal.stop * 1.001 && price < signal.target * 0.999)) return false;
+    } else {
+      if (!(price < signal.stop * 0.999 && price > signal.target * 1.001)) return false;
+    }
+    const stopPct = isLong ? (price - signal.stop) / price : (signal.stop - price) / price;
     if (!(stopPct > 0)) return false;
 
     const riskAmount = book.equity * cfg.riskPerTradePct;
@@ -597,10 +609,14 @@ export class TradingEngine {
       brokerMode: fill.brokerMode,
     });
     this.setAgent('executor', 'active', `${action} ${market.symbol} [${book.label}] @ $${fill.fillPrice}`, `${this.state.trades.length} fills`);
+    const trailNote =
+      position.trailActivatePrice != null
+        ? ` | Trail啟動 $${position.trailActivatePrice.toFixed(2)}`
+        : ` | TP $${position.takeProfitPrice}`;
     this.addLog(
       'executor',
       'trade',
-      `[${book.label}] ${action} ${market.symbol} $${fill.notional.toFixed(0)} @ $${fill.fillPrice} | SL $${position.stopLossPrice} | TP $${position.takeProfitPrice} — ${signal.thesis}`,
+      `[${book.label}] ${action} ${market.symbol} $${fill.notional.toFixed(0)} @ $${fill.fillPrice} | SL $${position.stopLossPrice}${trailNote} — ${signal.thesis}`,
       market.symbol
     );
     return true;
@@ -719,9 +735,28 @@ export class TradingEngine {
 
   // ---------------- main cycle ----------------
 
-  private buildContext(m: MarketSnapshot): StrategyContext | null {
-    const { c15, c1h, c4h, c1d } = getCachedCandles(m.symbol);
-    if (c15.length < 40 && c1h.length < 40 && c4h.length < 20) return null;
+  private stripUnclosed(
+    candles: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }>,
+    closeAfterSec: number
+  ) {
+    if (candles.length < 2) return candles;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const last = candles[candles.length - 1];
+    if (nowSec < last.time + closeAfterSec) {
+      return candles.slice(0, -1);
+    }
+    return candles;
+  }
+
+  private buildContext(m: MarketSnapshot, closedBarsOnly = false): StrategyContext | null {
+    const cached = getCachedCandles(m.symbol);
+    const c15 = cached.c15;
+    const c1h = closedBarsOnly ? this.stripUnclosed(cached.c1h, 3600) : cached.c1h;
+    const c4h = closedBarsOnly ? this.stripUnclosed(cached.c4h, 14400) : cached.c4h;
+    // Crypto 1D closes at open+86400s; US stock 1D opens 09:30 NY and closes 16:00 NY (+23400s)
+    const dailyDuration = m.assetClass === 'crypto' ? 86400 : 23400;
+    const c1d = closedBarsOnly ? this.stripUnclosed(cached.c1d, dailyDuration) : cached.c1d;
+    if (c15.length < 40 && c1h.length < 40 && c4h.length < 20 && c1d.length < 40) return null;
     return {
       symbol: m.symbol,
       assetClass: m.assetClass,
@@ -861,12 +896,17 @@ export class TradingEngine {
 
       for (const m of markets) {
         m.activeSignals = [];
-        const ctx = this.buildContext(m);
+        // Strict closed-bar evaluation (exact parity with backtest — no mid-candle fakeouts!)
+        const ctx = this.buildContext(m, true);
         if (!ctx) continue;
         let longSigCount = 0;
         let shortSigCount = 0;
         for (const s of AUTO_STRATEGIES) {
-          const sig = evaluateStrategy(s, ctx);
+          const tf = STRATEGY_TIMEFRAME[s];
+          const primaryClosed = tf === '1d' ? ctx.c1d : tf === '4h' ? ctx.c4h : ctx.c1h;
+          const closedClose = primaryClosed[primaryClosed.length - 1]?.close;
+          const evalCtx = closedClose ? { ...ctx, price: closedClose } : ctx;
+          const sig = evaluateStrategy(s, evalCtx);
           if (!sig) continue;
           m.activeSignals.push(s);
           if (sig.side === 'LONG') longSigCount += 1;

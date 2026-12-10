@@ -366,7 +366,8 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
       : null;
     const risk = rawStop !== null ? rawStop - currentPrice : 0;
     const stopPct = rawStop !== null ? risk / currentPrice : 0;
-    const target = rawStop !== null ? currentPrice - S123_TARGET_R * risk : null;
+    const target =
+      rawStop !== null ? Math.max(currentPrice * 0.25, currentPrice - S123_TARGET_R * risk) : null;
     const trailDist = S123_TRAIL_ATR * atr;
     const trailActivatePrice = rawStop !== null ? currentPrice - S123_TRAIL_ACT_R * risk : null;
     const stopOk =
@@ -551,7 +552,7 @@ export function detectSurge(c1d: Candle[], price: number): SurgeMetrics {
 
   if (squeezed && atr > 0 && downsideBreak) {
     const stop = price + stopDist;
-    const target = price - SURGE_CAP_R * stopDist;
+    const target = Math.max(price * 0.25, price - SURGE_CAP_R * stopDist);
     const valid =
       stop > 0 && target > 0 && stop > price * 1.0025 && stop < price * 1.22 && target < price * 0.997;
     if (valid) {

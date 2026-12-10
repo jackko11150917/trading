@@ -642,6 +642,8 @@ export function App() {
               positionSide={selectedPosition?.side}
               entryPrice={selectedPosition?.entryPrice}
               stopLossPrice={selectedPosition?.stopLossPrice ?? struct?.point2Stop ?? undefined}
+              stopKind={selectedPosition?.stopKind}
+              trailActivatePrice={selectedPosition?.trailActivatePrice}
               takeProfitPrice={selectedPosition?.takeProfitPrice}
               supportZoneLow={struct?.supportZoneLow}
               supportZoneHigh={struct?.supportZoneHigh}
@@ -869,8 +871,7 @@ export function App() {
             {bottomTab === 'positions' ? (
               state.positions.length === 0 ? (
                 <div className="text-muted" style={{ padding: 20 }}>
-                  暫時未有持倉。4 個策略會各自獨立於 1H 週期雙向掃描 18 個市場，只要多頭或空頭訊號齊勾就會用自己嘅帳戶入場（每筆冒 {(state.riskConfig.riskPerTradePct * 100).toFixed(1)}% 風險）。
-                  {state.riskConfig.requireUptrendRegime ? ' 已開日線趨勢過濾：順勢多空，震盪市觀望。' : ''}
+                  暫時未有持倉。4 個策略會於已收線 4H／1D K 棒雙向掃描 {state.markets.length} 個市場，只要訊號齊勾就會入場（每筆冒 {(state.riskConfig.riskPerTradePct * 100).toFixed(1)}% 風險，並以 ATR 移動止盈追蹤套現）。
                 </div>
               ) : (
                 <table>
@@ -878,7 +879,7 @@ export function App() {
                     <tr>
                       <th>標的 / 策略</th>
                       <th>成本 / 現價</th>
-                      <th>SL / TP</th>
+                      <th>止損 / 移動止盈</th>
                       <th>市值</th>
                       <th>浮盈</th>
                       <th>操作</th>
@@ -921,11 +922,34 @@ export function App() {
                           <div>{formatPrice(p.entryPrice)}</div>
                           <div className="text-muted">{formatPrice(p.currentPrice)}</div>
                         </td>
-                        <td>
-                          <div className={p.breakevenLocked ? 'text-cyan' : 'text-red'}>
+                        <td
+                          title={
+                            p.trailActivatePrice
+                              ? `止損 ${formatPrice(p.stopLossPrice)} · 移動止盈啟動價 ${formatPrice(p.trailActivatePrice)}（追蹤距離 ${formatPrice(p.trailDist ?? 0)}）· 極限封頂 ${formatPrice(p.takeProfitPrice)}`
+                              : `止損 ${formatPrice(p.stopLossPrice)} · 目標 ${formatPrice(p.takeProfitPrice)}`
+                          }
+                        >
+                          <div
+                            className={
+                              p.stopKind === 'trail'
+                                ? 'text-green'
+                                : p.breakevenLocked
+                                  ? 'text-cyan'
+                                  : 'text-red'
+                            }
+                          >
+                            {p.stopKind === 'trail' ? 'TRAIL ' : 'SL '}
                             {formatPrice(p.stopLossPrice)}
                           </div>
-                          <div className="text-green">{formatPrice(p.takeProfitPrice)}</div>
+                          {p.trailActivatePrice ? (
+                            <div className={p.stopKind === 'trail' ? 'text-cyan' : 'text-green'} style={{ fontSize: 10 }}>
+                              {p.stopKind === 'trail'
+                                ? `追蹤中 (±${formatPrice(p.trailDist ?? 0)})`
+                                : `啟動 ${formatPrice(p.trailActivatePrice)}`}
+                            </div>
+                          ) : (
+                            <div className="text-green">TP {formatPrice(p.takeProfitPrice)}</div>
+                          )}
                         </td>
                         <td>{formatMoney(p.marketValue)}</td>
                         <td className={p.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>

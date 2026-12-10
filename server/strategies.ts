@@ -208,7 +208,7 @@ export function evaluateStrategy(strategy: AutoStrategy, ctx: StrategyContext): 
 
       if (!bearVeto && (crossDn || catalystBear) && latest.close < slowNow && latest.close < latest.open) {
         const stop = price + stopDist;
-        const target = price - NEWS_CAP_R * stopDist;
+        const target = Math.max(price * 0.25, price - NEWS_CAP_R * stopDist);
         if (!validSignal('SHORT', price, stop, target)) return null;
         return {
           strategy,

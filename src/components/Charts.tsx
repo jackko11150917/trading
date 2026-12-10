@@ -80,6 +80,8 @@ export function CandleChart({
   positionSide,
   entryPrice,
   stopLossPrice,
+  stopKind,
+  trailActivatePrice,
   takeProfitPrice,
   supportZoneLow,
   supportZoneHigh,
@@ -93,6 +95,8 @@ export function CandleChart({
   positionSide?: PositionSide;
   entryPrice?: number;
   stopLossPrice?: number;
+  stopKind?: 'initial' | 'breakeven' | 'trail';
+  trailActivatePrice?: number | null;
   takeProfitPrice?: number;
   supportZoneLow?: number | null;
   supportZoneHigh?: number | null;
@@ -212,19 +216,33 @@ export function CandleChart({
       if (stopLossPrice) {
         series.createPriceLine({
           price: stopLossPrice,
-          color: breakevenLocked ? '#a78bfa' : '#ef4444',
+          color: stopKind === 'trail' ? '#10b981' : breakevenLocked ? '#a78bfa' : '#ef4444',
           lineWidth: 1,
           lineStyle: 2,
           axisLabelVisible: true,
-          title: breakevenLocked ? 'BE LOCK' : 'SL',
+          title: stopKind === 'trail' ? 'TRAIL' : breakevenLocked ? 'BE LOCK' : 'SL',
         });
       }
-      if (takeProfitPrice) {
+      if (trailActivatePrice && stopKind !== 'trail') {
+        series.createPriceLine({
+          price: trailActivatePrice,
+          color: '#10b981',
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: 'TRAIL 啟動',
+        });
+      }
+      if (
+        takeProfitPrice &&
+        (!trailActivatePrice ||
+          (entryPrice && Math.abs(takeProfitPrice - entryPrice) / entryPrice <= 0.35))
+      ) {
         series.createPriceLine({
           price: takeProfitPrice,
           color: '#10b981',
           lineWidth: 1,
-          lineStyle: 2,
+          lineStyle: 3,
           axisLabelVisible: true,
           title: 'TP',
         });
@@ -243,7 +261,7 @@ export function CandleChart({
       ro.disconnect();
       chart.remove();
     };
-  }, [candles, positionSide, entryPrice, stopLossPrice, takeProfitPrice, supportZoneLow, supportZoneHigh, breakevenLocked, smcZoneLow, smcZoneHigh, smcSweepLow, smcBias]);
+  }, [candles, positionSide, entryPrice, stopLossPrice, stopKind, trailActivatePrice, takeProfitPrice, supportZoneLow, supportZoneHigh, breakevenLocked, smcZoneLow, smcZoneHigh, smcSweepLow, smcBias]);
 
   return <div ref={containerRef} style={{ width: '100%', height: 270 }} />;
 }
