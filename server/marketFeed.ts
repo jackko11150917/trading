@@ -389,7 +389,7 @@ export async function mapWithConcurrency<T, R>(
 }
 
 export async function fetchAllMarkets(minSurgeScore = 62): Promise<MarketSnapshot[]> {
-  const results = await mapWithConcurrency(WATCHLIST, 4, (item) =>
+  const results = await mapWithConcurrency(WATCHLIST, 6, (item) =>
     fetchOneMarket(item, minSurgeScore)
   );
   return results.filter((m): m is MarketSnapshot => m !== null);

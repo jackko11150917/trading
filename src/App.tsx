@@ -721,7 +721,7 @@ export function App() {
           <div className="panel-header">
             <div className="panel-title">
               <Radar size={14} className="text-cyan" />
-              18 市場實時掃描器（結構 ＋ 爆升 ＋ 新聞）
+              {state.markets.length} 市場實時掃描器（結構 ＋ 爆升 ＋ 新聞）
             </div>
             <div className="tab-group">
               <button

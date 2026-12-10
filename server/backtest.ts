@@ -401,7 +401,7 @@ export async function runBacktest(
   const capital = cfg.capitalPerStrategy;
   const tfUsed = new Set<StrategyTimeframe>(AUTO_STRATEGIES.map((s) => STRATEGY_TIMEFRAME[s]));
   const need15m = tfUsed.has('15m');
-  const histories = await mapWithConcurrency(WATCHLIST, 4, async (item) => ({
+  const histories = await mapWithConcurrency(WATCHLIST, 6, async (item) => ({
     item,
     hist: await fetchHistory(item, need15m, range),
   }));

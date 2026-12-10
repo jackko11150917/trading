@@ -378,7 +378,7 @@ export class TradingEngine {
       results: prev?.results ?? {},
       notes: prev?.notes ?? [],
     };
-    this.addLog('brain', 'info', `開始 ${targetRange.toUpperCase()} 歷史回測：下載 18 個市場 1H/1D K 線並回放 4 個雙向策略...`);
+    this.addLog('brain', 'info', `開始 ${targetRange.toUpperCase()} 歷史回測：下載全市場 4H/1D K 線並回放 4 個雙向策略...`);
     this.emit();
 
     try {
