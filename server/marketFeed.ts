@@ -321,34 +321,47 @@ async function fetchLive15m(item: WatchlistItem): Promise<RawMarketResult> {
   return raw;
 }
 
-async function fetchOneMarket(item: WatchlistItem, minSurgeScore: number): Promise<MarketSnapshot | null> {
+async function fetchOneMarket(item: WatchlistItem, _minSurgeScore: number): Promise<MarketSnapshot | null> {
   try {
-    const raw = await fetchLive15m(item);
-    if (!Number.isFinite(raw.price) || raw.price <= 0) return null;
-
-    candleCache15m.set(item.symbol, { candles: raw.candles, fetchedAt: Date.now() });
-
+    // Skip unused 15m fetch during scans — all 4 strategies operate on 4H & 1D!
     const [candles1d, candles1h] = await Promise.all([
       getHigherTimeframeCandles(item, '1d'),
       getHigherTimeframeCandles(item, '1h'),
     ]);
+    if (candles1h.length < 2 && candles1d.length < 2) return null;
+
+    const latestBar = candles1h[candles1h.length - 1] ?? candles1d[candles1d.length - 1];
+    const price = latestBar.close;
+    if (!Number.isFinite(price) || price <= 0) return null;
+
+    const bars24h = item.assetClass === 'crypto' ? 24 : 7;
+    const prevBar =
+      candles1h[Math.max(0, candles1h.length - 1 - bars24h)] ??
+      candles1d[Math.max(0, candles1d.length - 2)] ??
+      latestBar;
+    const change24hPct = prevBar.close > 0 ? ((price - prevBar.close) / prevBar.close) * 100 : 0;
+    const recent = candles1h.slice(-bars24h);
+    const high24h = recent.length ? Math.max(...recent.map((c) => c.high)) : latestBar.high;
+    const low24h = recent.length ? Math.min(...recent.map((c) => c.low)) : latestBar.low;
+    const volume24h = recent.reduce((a, b) => a + b.volume, 0) * price;
+
     const candles4h =
       candleCache4h.get(item.symbol)?.candles ?? aggregate4hCandles(candles1h).slice(-LIVE_4H_BARS);
 
-    const tech = computeTechnicalSignals(candles1h.length >= 22 ? candles1h : raw.candles, raw.change24hPct);
-    const structure = evaluateStructureChecklist(candles4h, raw.price);
-    const surge = detectSurge(candles1d, raw.price);
-    const smc = analyzeSmc(candles4h, raw.price);
+    const tech = computeTechnicalSignals(candles1h.length >= 22 ? candles1h : candles1d, change24hPct);
+    const structure = evaluateStructureChecklist(candles4h, price);
+    const surge = detectSurge(candles1d, price);
+    const smc = analyzeSmc(candles4h, price);
 
     return {
       symbol: item.symbol,
       name: item.name,
       assetClass: item.assetClass,
-      price: raw.price,
-      change24hPct: Number(raw.change24hPct.toFixed(2)),
-      volume24h: Math.round(raw.volume24h),
-      high24h: raw.high24h,
-      low24h: raw.low24h,
+      price,
+      change24hPct: Number(change24hPct.toFixed(2)),
+      volume24h: Math.round(volume24h),
+      high24h,
+      low24h,
       rsi14: tech.rsi14,
       ema9: tech.ema9,
       ema21: tech.ema21,
@@ -364,7 +377,7 @@ async function fetchOneMarket(item: WatchlistItem, minSurgeScore: number): Promi
       surge,
       smc,
       updatedAt: new Date().toISOString(),
-      source: raw.source,
+      source: item.assetClass === 'crypto' ? 'Binance' : 'Yahoo Finance',
     };
   } catch {
     return null;
@@ -389,7 +402,7 @@ export async function mapWithConcurrency<T, R>(
 }
 
 export async function fetchAllMarkets(minSurgeScore = 62): Promise<MarketSnapshot[]> {
-  const results = await mapWithConcurrency(WATCHLIST, 6, (item) =>
+  const results = await mapWithConcurrency(WATCHLIST, 10, (item) =>
     fetchOneMarket(item, minSurgeScore)
   );
   return results.filter((m): m is MarketSnapshot => m !== null);

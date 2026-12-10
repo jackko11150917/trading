@@ -66,6 +66,7 @@ export function App() {
   const [chartTf, setChartTf] = useState<'15m' | '1h' | '4h' | '1d'>('4h');
   const [candles, setCandles] = useState<Candle[]>([]);
   const [marketFilter, setMarketFilter] = useState<'all' | 'stock' | 'crypto'>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const [bottomTab, setBottomTab] = useState<'positions' | 'trades'>('positions');
   const [showRiskModal, setShowRiskModal] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -156,9 +157,16 @@ export function App() {
 
   const filteredMarkets = useMemo(() => {
     if (!state) return [];
-    if (marketFilter === 'all') return state.markets;
-    return state.markets.filter((m) => m.assetClass === marketFilter);
-  }, [state, marketFilter]);
+    const base =
+      marketFilter === 'all'
+        ? state.markets
+        : state.markets.filter((m) => m.assetClass === marketFilter);
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (m) => m.symbol.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)
+    );
+  }, [state, marketFilter, searchQuery]);
 
   const handleToggleEngine = async () => {
     const res = await fetch('/api/engine/toggle', { method: 'POST' });
@@ -723,7 +731,23 @@ export function App() {
               <Radar size={14} className="text-cyan" />
               {state.markets.length} 市場實時掃描器（結構 ＋ 爆升 ＋ 新聞）
             </div>
-            <div className="tab-group">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="text"
+                placeholder="搜尋標的..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                style={{
+                  background: '#080b10',
+                  border: '1px solid var(--border-strong)',
+                  borderRadius: 6,
+                  padding: '3px 8px',
+                  color: 'var(--text-primary)',
+                  fontSize: 11,
+                  width: 115,
+                }}
+              />
+              <div className="tab-group">
               <button
                 className={`tab-btn ${marketFilter === 'all' ? 'active' : ''}`}
                 onClick={() => setMarketFilter('all')}
@@ -742,6 +766,7 @@ export function App() {
               >
                 Crypto 24/7
               </button>
+              </div>
             </div>
           </div>
           <div className="table-wrap">
