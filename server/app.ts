@@ -18,8 +18,10 @@ export function createApp(engine: TradingEngine) {
   app.get('/api/state', async (_req, res) => {
     await engine.syncFromStorage();
     const st = engine.getState();
-    // On fresh serverless cold start with empty markets, run one quick cycle
-    if (isServerless && st.markets.length === 0) {
+    const lastTs = st.lastCycleAt ? new Date(st.lastCycleAt).getTime() : 0;
+    const isStale = !lastTs || Date.now() - lastTs > 5 * 60 * 1000;
+    // On Vercel serverless, auto-refresh if empty or >5 min stale while running
+    if (isServerless && (st.markets.length === 0 || (st.running && isStale))) {
       await engine.runCronTick();
     }
     res.json(engine.getState());

@@ -2,8 +2,8 @@ name: Aegis Desk 24/7 Trading Tick
 
 on:
   schedule:
-    # Runs every 10 minutes, 24/7 (free on GitHub Actions)
-    - cron: '*/10 * * * *'
+    # Off-peak minutes (:17 and :47) to avoid GitHub Actions :00/:10/:20/:30 queue drops
+    - cron: '17,47 * * * *'
   workflow_dispatch:
 
 jobs:
