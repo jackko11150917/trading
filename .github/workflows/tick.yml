@@ -15,11 +15,8 @@ jobs:
           APP_URL: ${{ secrets.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          if [ -z "$APP_URL" ]; then
-            echo "Set repository secret APP_URL (e.g. https://your-app.vercel.app) first."
-            exit 0
-          fi
-          URL="${APP_URL%/}/api/cron/tick"
+          TARGET_URL="${APP_URL:-https://trading-jade-tau.vercel.app}"
+          URL="${TARGET_URL%/}/api/cron/tick"
           if [ -n "$CRON_SECRET" ]; then
             curl -fsSL -X POST -H "Authorization: Bearer $CRON_SECRET" "$URL"
           else
