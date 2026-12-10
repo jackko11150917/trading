@@ -7,8 +7,19 @@ const STATE_FILE = path.join(DATA_DIR, 'desk-state-v4.json');
 const REDIS_KEY = 'aegis-desk:state:v4';
 
 function getRedisConfig(): { url: string; token: string } | null {
-  const url = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();
-  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '').trim();
+  let url = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();
+  let token = (process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '').trim();
+  if (!url || !token) {
+    // Also detect custom-prefixed Vercel Storage Upstash/KV variables
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!url && v && (k.endsWith('_REDIS_REST_URL') || k.endsWith('_KV_REST_API_URL'))) {
+        url = v.trim();
+      }
+      if (!token && v && (k.endsWith('_REDIS_REST_TOKEN') || k.endsWith('_KV_REST_API_TOKEN'))) {
+        token = v.trim();
+      }
+    }
+  }
   if (!url || !token) return null;
   return { url: url.replace(/\/+$/, ''), token };
 }

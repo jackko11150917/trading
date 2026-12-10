@@ -10,7 +10,13 @@ import type {
   WatchlistItem,
 } from '../shared/types.js';
 import { AUTO_STRATEGIES } from '../shared/types.js';
-import { aggregate4hCandles, fetchBinanceHistory, fetchBinanceKlines, fetchYahoo } from './marketFeed.js';
+import {
+  aggregate4hCandles,
+  fetchBinanceHistory,
+  fetchBinanceKlines,
+  fetchYahoo,
+  mapWithConcurrency,
+} from './marketFeed.js';
 import {
   STRATEGY_TIMEFRAME,
   evaluateStrategy,
@@ -395,9 +401,10 @@ export async function runBacktest(
   const capital = cfg.capitalPerStrategy;
   const tfUsed = new Set<StrategyTimeframe>(AUTO_STRATEGIES.map((s) => STRATEGY_TIMEFRAME[s]));
   const need15m = tfUsed.has('15m');
-  const histories = await Promise.all(
-    WATCHLIST.map(async (item) => ({ item, hist: await fetchHistory(item, need15m, range) }))
-  );
+  const histories = await mapWithConcurrency(WATCHLIST, 4, async (item) => ({
+    item,
+    hist: await fetchHistory(item, need15m, range),
+  }));
   const usable = histories.filter(
     (h): h is { item: WatchlistItem; hist: History } =>
       h.hist !== null &&

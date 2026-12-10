@@ -63,13 +63,15 @@ export function aggregate4hCandles(c1h: Candle[]): Candle[] {
   return out;
 }
 
+const BINANCE_BASE = 'https://data-api.binance.vision';
+
 export async function fetchBinanceKlines(
   binanceSymbol: string,
   interval: BinanceInterval,
   limit: number
 ): Promise<Candle[]> {
   const res = await fetch(
-    `https://api.binance.com/api/v3/klines?symbol=${binanceSymbol}&interval=${interval}&limit=${Math.min(1000, limit)}`,
+    `${BINANCE_BASE}/api/v3/klines?symbol=${binanceSymbol}&interval=${interval}&limit=${Math.min(1000, limit)}`,
     { signal: AbortSignal.timeout(9000) }
   );
   if (!res.ok) throw new Error(`Binance klines HTTP ${res.status}`);
@@ -97,7 +99,7 @@ export async function fetchBinanceHistory(
   while (out.length < totalBars) {
     const limit = Math.min(1000, totalBars - out.length);
     const url =
-      `https://api.binance.com/api/v3/klines?symbol=${binanceSymbol}&interval=${interval}&limit=${limit}` +
+      `${BINANCE_BASE}/api/v3/klines?symbol=${binanceSymbol}&interval=${interval}&limit=${limit}` +
       (endTime ? `&endTime=${endTime}` : '');
     const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`Binance klines HTTP ${res.status}`);
@@ -123,7 +125,7 @@ export async function fetchBinanceHistory(
 async function fetchBinance(item: WatchlistItem): Promise<RawMarketResult> {
   if (!item.binanceSymbol) throw new Error('No Binance symbol');
   const [tickerRes, candles] = await Promise.all([
-    fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${item.binanceSymbol}`, {
+    fetch(`${BINANCE_BASE}/api/v3/ticker/24hr?symbol=${item.binanceSymbol}`, {
       signal: AbortSignal.timeout(6000),
     }),
     fetchBinanceKlines(item.binanceSymbol, '15m', LIVE_15M_BARS),
@@ -156,19 +158,33 @@ export async function fetchYahoo(
   range = '5d',
   includePrePost = true
 ): Promise<RawMarketResult> {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-    yahooSymbol
-  )}?interval=${interval}&range=${range}&includePrePost=${includePrePost}`;
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  let res: Response | null = null;
+  let lastStatus = 0;
 
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': USER_AGENT,
-      Accept: 'application/json',
-    },
-    signal: AbortSignal.timeout(12000),
-  });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const host = hosts[attempt % hosts.length];
+    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(
+      yahooSymbol
+    )}?interval=${interval}&range=${range}&includePrePost=${includePrePost}`;
+    try {
+      res = await fetch(url, {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (res.ok) break;
+      lastStatus = res.status;
+      if (res.status !== 429 && res.status < 500) break;
+    } catch {
+      lastStatus = 0;
+    }
+    await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+  }
 
-  if (!res.ok) throw new Error(`Yahoo HTTP ${res.status}`);
+  if (!res || !res.ok) throw new Error(`Yahoo HTTP ${lastStatus}`);
 
   const json = (await res.json()) as {
     chart?: {
@@ -355,8 +371,27 @@ async function fetchOneMarket(item: WatchlistItem, minSurgeScore: number): Promi
   }
 }
 
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 export async function fetchAllMarkets(minSurgeScore = 62): Promise<MarketSnapshot[]> {
-  const results = await Promise.all(WATCHLIST.map((item) => fetchOneMarket(item, minSurgeScore)));
+  const results = await mapWithConcurrency(WATCHLIST, 4, (item) =>
+    fetchOneMarket(item, minSurgeScore)
+  );
   return results.filter((m): m is MarketSnapshot => m !== null);
 }
 
