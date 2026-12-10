@@ -201,7 +201,9 @@ export class TradingEngine {
   private timer: NodeJS.Timeout | null = null;
   private backtestTimer: NodeJS.Timeout | null = null;
   private isCycling = false;
+  private isCyclingSince = 0;
   private backtestRunning = false;
+  private backtestRunningSince = 0;
   private lastNewsFetchAt = 0;
   private cooldowns = new Map<string, number>();
   private listeners = new Set<(state: DeskState) => void>();
@@ -330,7 +332,8 @@ export class TradingEngine {
 
   private scheduleNext() {
     if (this.timer) clearTimeout(this.timer);
-    if (!this.state.running) return;
+    // Never schedule background setTimeout timers on Vercel Serverless (causes frozen zombie locks)
+    if (process.env.VERCEL || !this.state.running) return;
     const ms = Math.max(10, this.state.riskConfig.scanIntervalSeconds) * 1000;
     this.timer = setTimeout(() => void this.runCycle(false), ms);
   }
@@ -367,8 +370,9 @@ export class TradingEngine {
   // ---------------- backtest & auto-pause ----------------
 
   async runBacktestNow(range?: BacktestRange): Promise<DeskState> {
-    if (this.backtestRunning) return this.state;
+    if (this.backtestRunning && Date.now() - this.backtestRunningSince < 55_000) return this.state;
     this.backtestRunning = true;
+    this.backtestRunningSince = Date.now();
     const prev = this.state.backtest;
     const targetRange: BacktestRange = range ?? prev?.range ?? '2y';
     this.state.backtest = {
@@ -402,6 +406,7 @@ export class TradingEngine {
       this.addLog('brain', 'error', `回測失敗：${msg}`);
     } finally {
       this.backtestRunning = false;
+      this.backtestRunningSince = 0;
       this.emit();
     }
     return this.state;
@@ -772,8 +777,9 @@ export class TradingEngine {
   }
 
   async runCycle(forceNews = false): Promise<DeskState> {
-    if (this.isCycling) return this.state;
+    if (this.isCycling && Date.now() - this.isCyclingSince < 55_000) return this.state;
     this.isCycling = true;
+    this.isCyclingSince = Date.now();
 
     try {
       this.refreshLlmFlags();
@@ -961,6 +967,7 @@ export class TradingEngine {
       this.emit();
     } finally {
       this.isCycling = false;
+      this.isCyclingSince = 0;
       this.scheduleNext();
     }
 
