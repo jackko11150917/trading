@@ -6,12 +6,14 @@ import type {
   RiskConfig,
   StrategyTimeframe,
 } from '../shared/types.js';
-import { calculateATR, calculateEMA, calculateEMASeries } from './indicators.js';
+import { calculateADX, calculateATR, calculateEMA, calculateEMASeries } from './indicators.js';
+import { evaluateScalp1hSignal } from './scalp.js';
 import { analyzeSmc } from './smc.js';
 import { detectSurge, evaluateStructureChecklist } from './structure.js';
 
 /** Primary evaluation timeframe per strategy ('15m' | '1h' | '4h' | '1d'). */
 export const STRATEGY_TIMEFRAME: Record<AutoStrategy, StrategyTimeframe> = {
+  SCALP_1H: '1h',
   SMC: '4h',
   STRUCTURE_123: '4h',
   SURGE_SCALP: '1d',
@@ -77,6 +79,7 @@ export function regimeAllowsShort(c1d: Candle[], price: number): boolean {
 
 const NEWS_FAST_EMA = 12;
 const NEWS_SLOW_EMA = 26;
+const NEWS_MAX_ADX = 22;
 const NEWS_STOP_ATR = 2.0;
 const NEWS_TRAIL_ATR = 2.5;
 const NEWS_ACT_R = 1.0;
@@ -87,6 +90,23 @@ export function evaluateStrategy(strategy: AutoStrategy, ctx: StrategyContext): 
   if (!(price > 0)) return null;
 
   switch (strategy) {
+    case 'SCALP_1H': {
+      const scalp = evaluateScalp1hSignal(ctx.c1h, ctx.c1d, price);
+      if (!scalp) return null;
+      if (!validSignal(scalp.side, price, scalp.stop, scalp.target)) return null;
+      return {
+        strategy,
+        side: scalp.side,
+        stop: scalp.stop,
+        target: scalp.target,
+        partialAt: null,
+        trailPct: null,
+        trailDist: scalp.trailDist,
+        trailActivatePrice: scalp.trailActivatePrice,
+        thesis: scalp.detail,
+      };
+    }
+
     case 'SMC': {
       const smc = analyzeSmc(ctx.c4h, price);
       if (!smc.ready || !smc.side || smc.stop === null || smc.target === null) return null;
@@ -105,7 +125,7 @@ export function evaluateStrategy(strategy: AutoStrategy, ctx: StrategyContext): 
     }
 
     case 'STRUCTURE_123': {
-      const st = evaluateStructureChecklist(ctx.c4h, price);
+      const st = evaluateStructureChecklist(ctx.c4h, ctx.c1d, price);
       if (!st.readyToEnter || !st.side || st.point2Stop === null || st.target == null) return null;
       if (!validSignal(st.side, price, st.point2Stop, st.target)) return null;
       return {
@@ -139,20 +159,24 @@ export function evaluateStrategy(strategy: AutoStrategy, ctx: StrategyContext): 
     }
 
     case 'NEWS_CATALYST': {
-      if (ctx.c1d.length < Math.max(55, NEWS_SLOW_EMA + 20)) return null;
+      const c1d = ctx.c1d.length > 120 ? ctx.c1d.slice(-120) : ctx.c1d;
+      if (c1d.length < Math.max(55, NEWS_SLOW_EMA + 20)) return null;
 
-      const closes = ctx.c1d.map((c) => c.close);
+      // Anti-exhaustion: MACD zero-cross works best when emerging out of low/moderate ADX consolidation
+      if (calculateADX(c1d, 14) > NEWS_MAX_ADX) return null;
+
+      const closes = c1d.map((c) => c.close);
       const fastSeries = calculateEMASeries(closes, NEWS_FAST_EMA);
       const slowSeries = calculateEMASeries(closes, NEWS_SLOW_EMA);
       const n = closes.length - 1;
-      const latest = ctx.c1d[n];
+      const latest = c1d[n];
 
       const fastNow = fastSeries[n];
       const slowNow = slowSeries[n];
       const fastPrev = fastSeries[n - 1];
       const slowPrev = slowSeries[n - 1];
 
-      const atr = calculateATR(ctx.c1d, 14);
+      const atr = calculateATR(c1d, 14);
       if (!(atr > 0)) return null;
 
       // Live news integration:

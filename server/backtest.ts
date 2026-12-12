@@ -22,9 +22,12 @@ import {
   evaluateStrategy,
   momentumExit,
   stepExit,
+  validSignal,
+  type EntrySignal,
   type ExitState,
   type StrategyContext,
 } from './strategies.js';
+import { evaluateScalp1hSignal, scalpDailyBias } from './scalp.js';
 import { WATCHLIST } from './watchlist.js';
 
 export interface History {
@@ -151,6 +154,15 @@ export function simulate(
   let pos: SimPosition | null = null;
   let cooldownUntil = 0;
 
+  // Per-day cached daily regime bias for SCALP_1H (100% bit-exact with scalpDailyBias, ~20x faster on 1H bars)
+  let lastScalpD = -1;
+  let lastScalpD1Bias: PositionSide | null = null;
+
+  const needM15 = timeframe === '15m';
+  const needH1 = strategy === 'SCALP_1H' || timeframe === '1h';
+  const needH4 = strategy === 'SMC' || strategy === 'STRUCTURE_123' || timeframe === '4h';
+  const needD1 = strategy === 'SCALP_1H' || strategy === 'STRUCTURE_123' || strategy === 'SURGE_SCALP' || strategy === 'NEWS_CATALYST' || timeframe === '1d';
+
   const closePortion = (p: SimPosition, price: number, qty: number) => {
     const entryFeeSlice = qty * p.entryFeePerUnit;
     if (p.side === 'LONG') {
@@ -201,61 +213,96 @@ export function simulate(
 
     if (i >= n - 1) break;
 
-    // Zero-lookahead alignment: only include higher/lower timeframe bars whose close <= current bar close
+    // Zero-lookahead alignment: only advance pointers for timeframes used by this strategy
     const tClose = bar.time + barSec;
-    if (timeframe !== '15m') {
+    if (needM15 && timeframe !== '15m') {
       while (m15 < c15.length && c15[m15].time + 900 <= tClose) m15++;
     }
-    if (timeframe !== '1h') {
+    if (needH1 && timeframe !== '1h') {
       while (h < c1h.length && c1h[h].time + 3600 <= tClose) h++;
     }
-    if (timeframe !== '4h') {
+    if (needH4 && timeframe !== '4h') {
       while (h4 < c4h.length && c4h[h4].time + 14400 <= tClose) h4++;
     }
-    if (timeframe !== '1d') {
+    if (needD1 && timeframe !== '1d') {
       while (d < c1d.length && c1d[d].time + 86400 <= tClose) d++;
     }
 
     const needEval = (!pos && i >= cooldownUntil) || (pos && strategy === 'NEWS_CATALYST');
     if (!needEval) continue;
 
-    const ref = primary[Math.max(0, i - barsPerDay)].close;
-    const ctx: StrategyContext = {
-      symbol: item.symbol,
-      assetClass: item.assetClass,
-      c15:
-        timeframe === '15m'
-          ? c15.slice(Math.max(0, i - 119), i + 1)
-          : c15.slice(Math.max(0, m15 - 120), m15),
-      c1h:
+    let sig: EntrySignal | null = null;
+
+    if (strategy === 'SCALP_1H') {
+      // Bit-exact daily gate cache (only recomputes when daily pointer advances)
+      if (d !== lastScalpD) {
+        lastScalpD = d;
+        lastScalpD1Bias = scalpDailyBias(c1d.slice(Math.max(0, d - 120), d));
+      }
+      if (!lastScalpD1Bias) continue;
+      if (lastScalpD1Bias === 'LONG' && !(bar.close > bar.open)) continue;
+      if (lastScalpD1Bias === 'SHORT' && !(bar.close < bar.open)) continue;
+
+      const c1hSlice =
         timeframe === '1h'
           ? c1h.slice(Math.max(0, i - 159), i + 1)
-          : c1h.slice(Math.max(0, h - 160), h),
-      c4h:
-        timeframe === '4h'
-          ? c4h.slice(Math.max(0, i - 159), i + 1)
-          : c4h.slice(Math.max(0, h4 - 160), h4),
-      c1d:
-        timeframe === '1d'
-          ? c1d.slice(Math.max(0, i - 119), i + 1)
-          : c1d.slice(Math.max(0, d - 120), d),
-      price: bar.close,
-      change24hPct: ref > 0 ? (bar.close / ref - 1) * 100 : 0,
-      newsScore: 0, // no historical news available
-      config: cfg,
-    };
+          : c1h.slice(Math.max(0, h - 160), h);
+      const scalp = evaluateScalp1hSignal(c1hSlice, c1d, bar.close, lastScalpD1Bias);
+      if (!scalp || !validSignal(scalp.side, bar.close, scalp.stop, scalp.target)) continue;
+      sig = {
+        strategy,
+        side: scalp.side,
+        stop: scalp.stop,
+        target: scalp.target,
+        partialAt: null,
+        trailPct: null,
+        trailDist: scalp.trailDist,
+        trailActivatePrice: scalp.trailActivatePrice,
+        thesis: scalp.detail,
+      };
+    } else {
+      const ref = primary[Math.max(0, i - barsPerDay)].close;
+      const ctx: StrategyContext = {
+        symbol: item.symbol,
+        assetClass: item.assetClass,
+        c15: needM15
+          ? timeframe === '15m'
+            ? c15.slice(Math.max(0, i - 119), i + 1)
+            : c15.slice(Math.max(0, m15 - 120), m15)
+          : [],
+        c1h: needH1
+          ? timeframe === '1h'
+            ? c1h.slice(Math.max(0, i - 159), i + 1)
+            : c1h.slice(Math.max(0, h - 160), h)
+          : [],
+        c4h: needH4
+          ? timeframe === '4h'
+            ? c4h.slice(Math.max(0, i - 159), i + 1)
+            : c4h.slice(Math.max(0, h4 - 160), h4)
+          : [],
+        c1d: needD1
+          ? timeframe === '1d'
+            ? c1d.slice(Math.max(0, i - 119), i + 1)
+            : c1d.slice(Math.max(0, d - 120), d)
+          : [],
+        price: bar.close,
+        change24hPct: ref > 0 ? (bar.close / ref - 1) * 100 : 0,
+        newsScore: 0, // no historical news available
+        config: cfg,
+      };
 
-    if (pos && strategy === 'NEWS_CATALYST') {
-      if (momentumExit(ctx, pos.side)) {
-        closePortion(pos, bar.close, pos.qty);
-        finish(pos, bar.time, i);
-        pos = null;
-        cooldownUntil = i + 2;
+      if (pos && strategy === 'NEWS_CATALYST') {
+        if (momentumExit(ctx, pos.side)) {
+          closePortion(pos, bar.close, pos.qty);
+          finish(pos, bar.time, i);
+          pos = null;
+          cooldownUntil = i + 2;
+        }
+        continue;
       }
-      continue;
-    }
 
-    const sig = evaluateStrategy(strategy, ctx);
+      sig = evaluateStrategy(strategy, ctx);
+    }
     if (!sig) continue;
 
     const nextBar = primary[i + 1];
@@ -364,6 +411,11 @@ function summarize(
     .map(([symbol, v]) => ({ symbol, pnl: Number(v.pnl.toFixed(2)), trades: v.trades }))
     .sort((a, b) => b.pnl - a.pnl);
 
+  const netPnlPct = Number(((cum / capital) * 100).toFixed(2));
+  const maxDrawdownPct = Number(((maxDD / capital) * 100).toFixed(2));
+  const returnToDd =
+    maxDrawdownPct > 0 ? Number((netPnlPct / maxDrawdownPct).toFixed(2)) : netPnlPct > 0 ? 99 : 0;
+
   return {
     strategy,
     timeframe,
@@ -375,12 +427,13 @@ function summarize(
     losses: losses.length,
     winRate: sorted.length ? Number(((wins.length / sorted.length) * 100).toFixed(1)) : 0,
     netPnl: Number(cum.toFixed(2)),
-    netPnlPct: Number(((cum / capital) * 100).toFixed(2)),
+    netPnlPct,
     profitFactor: grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 99 : 0,
     avgWinPct: Number(mean(wins.map((t) => t.pnlPct)).toFixed(2)),
     avgLossPct: Number(mean(losses.map((t) => t.pnlPct)).toFixed(2)),
     expectancyPct: Number(mean(sorted.map((t) => t.pnlPct)).toFixed(3)),
-    maxDrawdownPct: Number(((maxDD / capital) * 100).toFixed(2)),
+    maxDrawdownPct,
+    returnToDd,
     avgHoldBars: Number(mean(sorted.map((t) => t.holdBars)).toFixed(1)),
     oosTrades: oosTradesList.length,
     oosWinRate: oosTradesList.length ? Number(((oosWins.length / oosTradesList.length) * 100).toFixed(1)) : 0,
@@ -401,7 +454,7 @@ export async function runBacktest(
   const capital = cfg.capitalPerStrategy;
   const tfUsed = new Set<StrategyTimeframe>(AUTO_STRATEGIES.map((s) => STRATEGY_TIMEFRAME[s]));
   const need15m = tfUsed.has('15m');
-  const histories = await mapWithConcurrency(WATCHLIST, 12, async (item) => ({
+  const histories = await mapWithConcurrency(WATCHLIST, 16, async (item) => ({
     item,
     hist: await fetchHistory(item, need15m, range),
   }));
@@ -415,6 +468,7 @@ export async function runBacktest(
   );
 
   const allTrades: Record<AutoStrategy, SimTrade[]> = {
+    SCALP_1H: [],
     SMC: [],
     STRUCTURE_123: [],
     SURGE_SCALP: [],
@@ -479,10 +533,10 @@ export async function runBacktest(
     riskPerTradePct: cfg.riskPerTradePct,
     results,
     notes: [
-      `4H / 1D 雙向回測（LONG＋SHORT）＋ ATR Chandelier 移動止盈（區間 ${spec.label}，週期 ${tfList.toUpperCase()}）；每筆冒 ${(cfg.riskPerTradePct * 100).toFixed(1)}% 風險（上限 ${(cfg.maxPositionPct * 100).toFixed(0)}% 資金），已計手續費 ${cfg.feeBps}bps＋雙向不利滑點 ${cfg.slippageBps}bps。`,
+      `1H / 4H / 1D 雙向回測（LONG＋SHORT）＋ ATR Chandelier 移動止盈（區間 ${spec.label}，週期 ${tfList.toUpperCase()}，涵蓋 ${usable.length} 個高流動性市場）；每筆冒 ${(cfg.riskPerTradePct * 100).toFixed(1)}% 風險（上限 ${(cfg.maxPositionPct * 100).toFixed(0)}% 資金），已計手續費 ${cfg.feeBps}bps＋雙向不利滑點 ${cfg.slippageBps}bps。`,
       '訊號喺 K 線收市確認，下一根開市價入場（零未來函數偷睇）；同一根 K 同時掂止損同目標，一律當止損（保守估算）。',
       '樣本內／樣本外（IS/OOS）按時間順序以 60% / 40% 切分；合資格標準需總交易 ≥ 15、PF ≥ 1.20、淨賺且 OOS（≥ 5 筆）PF ≥ 1.05 及淨賺。',
-      `「動能＋新聞」策略冇歷史新聞數據，回測只計技術動能（1D EMA12/26 零軸翻轉＋Chandelier 移動止盈），實盤會自動疊加新聞催化／反向否決。`,
+      `「動能＋新聞」策略冇歷史新聞數據，回測只計技術動能（1D ADX≤22 低波區 EMA12/26 零軸翻轉＋Chandelier 移動止盈），實盤會自動疊加新聞催化／反向否決。`,
       '每個標的獨立模擬，冇計多個標的同時持倉嘅資金重疊；過往回測唔代表將來回報。',
     ],
   };

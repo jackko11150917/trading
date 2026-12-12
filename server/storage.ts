@@ -3,8 +3,8 @@ import path from 'node:path';
 import type { DeskState } from '../shared/types.js';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STATE_FILE = path.join(DATA_DIR, 'desk-state-v4.json');
-const REDIS_KEY = 'aegis-desk:state:v4';
+const STATE_FILE = path.join(DATA_DIR, 'desk-state-v5.json');
+const REDIS_KEY = 'aegis-desk:state:v5';
 
 function getRedisConfig(): { url: string; token: string } | null {
   let url = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();

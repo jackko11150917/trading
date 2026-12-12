@@ -31,7 +31,7 @@ export function Leaderboard({
     const ra = results[a];
     const rb = results[b];
     if (ra && rb) return rb.netPnl - ra.netPnl;
-    return state.books[b].totalPnl - state.books[a].totalPnl;
+    return (state.books[b]?.totalPnl ?? 0) - (state.books[a]?.totalPnl ?? 0);
   });
 
   const qualified = (s: AutoStrategy) => {
@@ -60,7 +60,7 @@ export function Leaderboard({
         .map((tf) => tf.toUpperCase())
     )
   );
-  const tfSummary = timeframes.length > 0 ? timeframes.join('/') : '4H/1D';
+  const tfSummary = timeframes.length > 0 ? timeframes.join('/') : '1H/4H/1D';
 
   return (
     <section className="panel col-12">
@@ -69,12 +69,12 @@ export function Leaderboard({
           <Trophy size={14} className="text-amber" />
           策略擂台：邊個策略真係賺錢（IS ＋ OOS 雙向驗證）
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <span className="mono text-muted" style={{ fontSize: 11 }}>
+        <div className="panel-header-actions">
+          <span className="mono text-muted bt-summary-text">
             {bt?.status === 'done'
               ? `回測 ${dateOnly(bt.periodFrom)} → ${dateOnly(bt.periodTo)} · ${bt.symbolsTested} 個市場 · ${bt.barsTested.toLocaleString()} 根 ${tfSummary} K`
               : running
-                ? '回測中：下載歷史 K 線並回放 4 個雙向策略…'
+                ? `回測中：下載歷史 K 線並回放 ${AUTO_STRATEGIES.length} 個雙向策略…`
                 : bt?.status === 'error'
                   ? `回測失敗：${bt.error}`
                   : '未有回測'}
@@ -111,12 +111,12 @@ export function Leaderboard({
           雙向 LONG＋SHORT 驗證通過（總交易 ≥ 15、PF ≥ 1.20 且樣本外 OOS PF ≥ 1.05 及正回報）：
           <strong>{qualifiedList.map((s) => STRATEGY_LABELS[s]).join('、')}</strong>
           {allQualified
-            ? '（全部 4 個策略均通過 IS＋OOS 雙重驗證）。'
+            ? `（全部 ${AUTO_STRATEGIES.length} 個策略均通過 IS＋OOS 雙重驗證）。`
             : `。其餘策略${state.riskConfig.autoDisableLosers ? '已自動暫停開新倉' : '只建議繼續模擬'}。`}
         </div>
       )}
 
-      <div className="table-wrap" style={{ maxHeight: 'none' }}>
+      <div className="table-wrap leaderboard-scroll" style={{ maxHeight: 'none' }}>
         <table className="leaderboard-table">
           <thead>
             <tr>
@@ -131,6 +131,7 @@ export function Leaderboard({
               <th>PF</th>
               <th>淨回報</th>
               <th>最大回撤</th>
+              <th title="Calmar 比率（淨回報 ÷ 最大回撤），≥ 3.0x 為機構級風險回報">回報/回撤</th>
               <th className="th-group">樣本外 OOS PF</th>
               <th>樣本外 OOS 回報</th>
               <th>回測曲線</th>
@@ -144,6 +145,7 @@ export function Leaderboard({
             {rows.map((s, idx) => {
               const r = results[s];
               const book = state.books[s];
+              if (!book) return null;
               const ok = qualified(s);
               const status = !book.enabled
                 ? { cls: 'chip-off', text: '已關閉' }
@@ -151,14 +153,28 @@ export function Leaderboard({
                   ? { cls: 'chip-warn', text: '自動暫停' }
                   : { cls: 'chip-on', text: '運行中' };
               const hasOos = Boolean(r && r.oosTrades > 0);
+              const hasCalmar = Boolean(r && typeof r.returnToDd === 'number' && Number.isFinite(r.returnToDd));
+              const calmarVal = hasCalmar && r ? r.returnToDd : 0;
+              const calmarCls = !hasCalmar
+                ? 'text-muted'
+                : calmarVal >= 3.0
+                  ? 'text-emerald-strong'
+                  : calmarVal >= 1.5
+                    ? 'text-green'
+                    : calmarVal >= 0.8
+                      ? 'text-amber'
+                      : 'text-red';
+
               return (
                 <tr key={s} className={idx === 0 && ok ? 'row-leader' : ''}>
-                  <td className="text-muted">{idx + 1}</td>
+                  <td className="text-muted rank-cell">{idx + 1}</td>
                   <td>
-                    <span className={`strat-badge strat-${s}`}>{STRATEGY_LABELS[s]}</span>
-                    {r && (
-                      <span className={`qual ${ok ? 'qual-ok' : 'qual-bad'}`}>{ok ? '合資格' : '未合格'}</span>
-                    )}
+                    <div className="strat-cell">
+                      <span className={`strat-badge strat-${s}`}>{STRATEGY_LABELS[s]}</span>
+                      {r && (
+                        <span className={`qual ${ok ? 'qual-ok' : 'qual-bad'}`}>{ok ? '合資格' : '未合格'}</span>
+                      )}
+                    </div>
                   </td>
                   <td>
                     <span className={`chip ${status.cls}`} title={book.pauseReason ?? ''}>
@@ -215,6 +231,16 @@ export function Leaderboard({
                     {r ? pct(r.netPnlPct) : '—'}
                   </td>
                   <td className="text-red">{r ? `-${r.maxDrawdownPct}%` : '—'}</td>
+                  <td
+                    className={calmarCls}
+                    title={
+                      hasCalmar && r
+                        ? `Calmar 比率 ${r.returnToDd.toFixed(2)}x（淨回報 ${pct(r.netPnlPct)} ÷ 最大回撤 ${r.maxDrawdownPct}%）`
+                        : ''
+                    }
+                  >
+                    {hasCalmar && r ? `${r.returnToDd.toFixed(2)}x` : '—'}
+                  </td>
                   <td
                     className={`td-group ${
                       hasOos && r

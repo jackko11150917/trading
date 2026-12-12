@@ -15,9 +15,20 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   TrendingUp,
+  Zap,
 } from 'lucide-react';
-import type { AgentRole, BacktestRange, Candle, DeskState, RiskConfig, StrategyTag, TradeAction } from '../shared/types';
-import { STRATEGY_LABELS } from '../shared/types';
+import type {
+  AgentRole,
+  AutoStrategy,
+  BacktestRange,
+  Candle,
+  DeskState,
+  Position,
+  RiskConfig,
+  StrategyTag,
+  TradeAction,
+} from '../shared/types';
+import { AUTO_STRATEGIES, STRATEGY_LABELS } from '../shared/types';
 import { CandleChart, EquityChart, Sparkline } from './components/Charts';
 import { Leaderboard } from './components/Leaderboard';
 import { RiskModal } from './components/RiskModal';
@@ -60,6 +71,120 @@ const ACTION_TITLES: Record<TradeAction, string> = {
 
 const AGENT_ORDER: AgentRole[] = ['scanner', 'news', 'brain', 'risk', 'executor'];
 
+type LedgerFilter = 'ALL' | AutoStrategy;
+
+const LEDGER_FILTER_CHIPS: Array<{ id: LedgerFilter; label: string }> = [
+  { id: 'ALL', label: '全部' },
+  { id: 'SCALP_1H', label: '短線狙擊' },
+  { id: 'SMC', label: 'SMC' },
+  { id: 'STRUCTURE_123', label: '1-2-3' },
+  { id: 'SURGE_SCALP', label: '爆升' },
+  { id: 'NEWS_CATALYST', label: '動能' },
+];
+
+function RMultipleBar({ position }: { position: Position }) {
+  const side = position.side ?? 'LONG';
+
+  if (position.stopKind === 'trail') {
+    const lockedPct =
+      position.entryPrice > 0
+        ? ((side === 'LONG'
+            ? position.stopLossPrice - position.entryPrice
+            : position.entryPrice - position.stopLossPrice) /
+            position.entryPrice) *
+          100
+        : 0;
+    return (
+      <div className="r-bar-wrap" title="已進入 ATR 移動止盈追蹤，利潤鎖定中">
+        <div className="r-bar-top">
+          <span className="r-trail-badge">+Trail 鎖利中</span>
+          {lockedPct > 0 && <span className="r-val text-green">鎖 +{lockedPct.toFixed(1)}%</span>}
+        </div>
+        <div className="r-track r-track-trail">
+          <div className="r-fill-trail" style={{ width: '100%' }} />
+        </div>
+      </div>
+    );
+  }
+
+  const risk = Math.abs(position.entryPrice - position.stopLossPrice);
+  const isInitial = position.stopKind === 'initial' && risk > 0;
+
+  if (!isInitial) {
+    const pnlPct = position.unrealizedPnlPct ?? 0;
+    const fillPct = Math.max(8, Math.min(100, 50 + pnlPct * 12));
+    return (
+      <div className="r-bar-wrap" title="止損已移至保本價，風險歸零">
+        <div className="r-bar-top">
+          <span className="r-be-badge">BE 保本</span>
+          <span className={`r-val ${pnlPct >= 0 ? 'text-green' : 'text-red'}`}>
+            {pnlPct >= 0 ? '+' : ''}
+            {pnlPct.toFixed(1)}%
+          </span>
+        </div>
+        <div className="r-track">
+          <div className="r-zero-tick" style={{ left: '50%' }} />
+          <div
+            className="r-fill r-fill-pos"
+            style={{ left: '50%', width: `${Math.max(0, fillPct - 50)}%` }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  const curR =
+    (side === 'LONG'
+      ? position.currentPrice - position.entryPrice
+      : position.entryPrice - position.currentPrice) / risk;
+
+  let trailR = 1.2;
+  if (position.trailActivatePrice) {
+    const computed =
+      (side === 'LONG'
+        ? position.trailActivatePrice - position.entryPrice
+        : position.entryPrice - position.trailActivatePrice) / risk;
+    if (Number.isFinite(computed) && computed >= 0.5 && computed <= 4.0) {
+      trailR = computed;
+    }
+  }
+
+  const totalSpan = 1 + trailR;
+  const zeroPct = (1 / totalSpan) * 100;
+  const clampedR = Math.max(-1, Math.min(trailR, curR));
+  const curPct = ((clampedR + 1) / totalSpan) * 100;
+  const fillLeft = Math.min(zeroPct, curPct);
+  const fillWidth = Math.abs(curPct - zeroPct);
+  const positive = curR >= 0;
+
+  return (
+    <div
+      className="r-bar-wrap"
+      title={`當前浮盈 ${curR >= 0 ? '+' : ''}${curR.toFixed(2)}R（-1R 止損 ← 0R 成本 → +${trailR.toFixed(1)}R 移動止盈啟動）`}
+    >
+      <div className="r-bar-top">
+        <span className="r-scale-label">-1R</span>
+        <span className={`r-val ${positive ? 'text-green' : 'text-red'}`}>
+          {curR >= 0 ? '+' : ''}
+          {curR.toFixed(2)}R
+        </span>
+        <span className="r-scale-label">+{trailR.toFixed(1)}R Trail</span>
+      </div>
+      <div className="r-track">
+        <div className="r-zero-tick" style={{ left: `${zeroPct.toFixed(1)}%` }} />
+        <div
+          className={`r-fill ${positive ? 'r-fill-pos' : 'r-fill-neg'}`}
+          style={{ left: `${fillLeft.toFixed(1)}%`, width: `${fillWidth.toFixed(1)}%` }}
+        />
+        <div
+          className={`r-thumb ${positive ? 'r-thumb-pos' : 'r-thumb-neg'}`}
+          style={{ left: `${curPct.toFixed(1)}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function App() {
   const [state, setState] = useState<DeskState | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<string>('NVDA');
@@ -68,6 +193,7 @@ export function App() {
   const [marketFilter, setMarketFilter] = useState<'all' | 'stock' | 'crypto'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [bottomTab, setBottomTab] = useState<'positions' | 'trades'>('positions');
+  const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>('ALL');
   const [showRiskModal, setShowRiskModal] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -168,6 +294,36 @@ export function App() {
     );
   }, [state, marketFilter, searchQuery]);
 
+  const filteredPositions = useMemo(() => {
+    if (!state) return [];
+    if (ledgerFilter === 'ALL') return state.positions;
+    return state.positions.filter((p) => p.strategy === ledgerFilter);
+  }, [state, ledgerFilter]);
+
+  const filteredTrades = useMemo(() => {
+    if (!state) return [];
+    if (ledgerFilter === 'ALL') return state.trades;
+    return state.trades.filter((t) => t.strategy === ledgerFilter);
+  }, [state, ledgerFilter]);
+
+  const ledgerCounts = useMemo(() => {
+    const items = bottomTab === 'positions' ? state?.positions ?? [] : state?.trades ?? [];
+    const counts: Record<LedgerFilter, number> = {
+      ALL: items.length,
+      SCALP_1H: 0,
+      SMC: 0,
+      STRUCTURE_123: 0,
+      SURGE_SCALP: 0,
+      NEWS_CATALYST: 0,
+    };
+    for (const item of items) {
+      if (item.strategy in counts) {
+        counts[item.strategy as AutoStrategy] += 1;
+      }
+    }
+    return counts;
+  }, [state, bottomTab]);
+
   const handleToggleEngine = async () => {
     const res = await fetch('/api/engine/toggle', { method: 'POST' });
     const data = (await res.json()) as { state: DeskState };
@@ -229,11 +385,12 @@ export function App() {
   if (!state) {
     return (
       <div className="desk-shell" style={{ justifyContent: 'center', alignItems: 'center' }}>
-        <div className="mono text-muted">正在連線至 Aegis Desk 雙引擎實時行情與多週期結構系統...</div>
+        <div className="mono text-muted">正在連線至 Aegis Desk 5 策略量化終端實時行情系統...</div>
       </div>
     );
   }
 
+  const scalp = selectedMarket?.scalp;
   const struct = selectedMarket?.structure;
   const surge = selectedMarket?.surge;
   const smc = selectedMarket?.smc;
@@ -260,22 +417,27 @@ export function App() {
       ]
     : [];
 
+  const totalMaxPositions = state.riskConfig.maxOpenPositions * AUTO_STRATEGIES.length;
+
   return (
     <div className="desk-shell">
       {/* Top Command Bar */}
       <header className="topbar">
         <div className="brand-group">
           <div className="brand-mark">A</div>
-          <div>
-            <div className="brand-title">Aegis Desk</div>
+          <div className="brand-text">
+            <div className="brand-title-row">
+              <span className="brand-title">Aegis Desk</span>
+              <span className="badge badge-paper">PAPER 模擬盤</span>
+              <span className={`badge ${state.running ? 'badge-live' : 'badge-paused'}`}>
+                {state.running && <span className="live-pulse-dot" />}
+                {state.running ? '自動交易中' : '已暫停'}
+              </span>
+            </div>
             <div className="brand-sub">
-              策略擂台 · 4H/1D 雙向多空 · ATR 移動止盈 · SMC / 1-2-3 結構 / 爆升快炒 / 動能＋新聞 同時運行
+              5 策略量化終端 · 1H 短線狙擊 / 4H SMC &amp; 1-2-3 / 1D 爆升 &amp; 動能 · 120 市場
             </div>
           </div>
-          <span className="badge badge-paper">PAPER 模擬盤</span>
-          <span className={`badge ${state.running ? 'badge-live' : 'badge-paused'}`}>
-            {state.running ? '自動交易中' : '已暫停'}
-          </span>
         </div>
 
         <div className="kpi-strip mono">
@@ -284,7 +446,7 @@ export function App() {
             <span className="kpi-val">{formatMoney(state.equity)}</span>
           </div>
           <div className="kpi-cell">
-            <span className="kpi-label">總盈虧 Total PnL</span>
+            <span className="kpi-label">總盈虧</span>
             <span className={`kpi-val ${state.totalPnl >= 0 ? 'text-green' : 'text-red'}`}>
               {state.totalPnl >= 0 ? '+' : ''}
               {formatMoney(state.totalPnl)} ({state.totalPnlPct >= 0 ? '+' : ''}
@@ -292,15 +454,15 @@ export function App() {
             </span>
           </div>
           <div className="kpi-cell">
-            <span className="kpi-label">勝率 Win Rate</span>
+            <span className="kpi-label">勝率</span>
             <span className="kpi-val">
               {state.winRate}% ({state.winCount}W/{state.lossCount}L)
             </span>
           </div>
           <div className="kpi-cell">
-            <span className="kpi-label">持倉 Positions</span>
+            <span className="kpi-label">總持倉</span>
             <span className="kpi-val">
-              {state.positions.length} / {state.riskConfig.maxOpenPositions}
+              {state.positions.length} / {totalMaxPositions}
             </span>
           </div>
           <div className="kpi-cell">
@@ -318,7 +480,7 @@ export function App() {
             {state.running ? '暫停' : '啟動'}
           </button>
           <button className="btn" disabled={scanning} onClick={handleScanNow}>
-            <RefreshCw size={13} />
+            <RefreshCw size={13} className={scanning ? 'spin' : ''} />
             {scanning ? '掃描中...' : '立即掃描'}
           </button>
           <button className="btn" onClick={() => setShowRiskModal(true)}>
@@ -354,7 +516,7 @@ export function App() {
           <div className="panel-header">
             <div className="panel-title">
               <Brain size={14} className="text-cyan" />
-              Multi-Agent 雙引擎協作中樞
+              Multi-Agent 五策略協作中樞
             </div>
             <span className="mono text-muted" style={{ fontSize: 11 }}>
               上次掃描：{state.lastCycleAt ? formatTime(state.lastCycleAt) : '初始化中'}
@@ -406,7 +568,7 @@ export function App() {
           <div className="panel-header">
             <div className="panel-title">
               <TrendingUp size={14} className="text-green" />
-              4 個策略合計淨值（各 {formatMoney(state.riskConfig.capitalPerStrategy)}）
+              {AUTO_STRATEGIES.length} 個策略合計淨值（各 {formatMoney(state.riskConfig.capitalPerStrategy)}）
             </div>
             <span className="mono text-muted" style={{ fontSize: 11 }}>
               本金 {formatMoney(state.initialCapital)}
@@ -452,14 +614,14 @@ export function App() {
           </div>
         </section>
 
-        {/* Row 2 Left: Live Multi-Timeframe Chart + 6-Gate Checklist + Surge Radar */}
+        {/* Row 2 Left: Live Multi-Timeframe Chart + 2x2 Strategy Inspector */}
         <section className="panel col-7">
           <div className="panel-header">
             <div className="panel-title">
               <Activity size={14} className="text-cyan" />
-              多週期 K 線 · 策略打勾狀態
+              多週期 K 線 · 實時策略打勾監視器
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="panel-header-actions">
               <div className="tab-group">
                 {(['15m', '1h', '4h', '1d'] as const).map((tf) => (
                   <button
@@ -479,7 +641,7 @@ export function App() {
                 <div className="chart-toolbar">
                   <div className="symbol-header">
                     <span className="symbol-title">{selectedMarket.symbol}</span>
-                    <span className="text-muted">{selectedMarket.name}</span>
+                    <span className="text-muted symbol-name">{selectedMarket.name}</span>
                     <span className="symbol-price mono">{formatPrice(selectedMarket.price)}</span>
                     <span
                       className={`mono ${selectedMarket.change24hPct >= 0 ? 'text-green' : 'text-red'}`}
@@ -491,9 +653,7 @@ export function App() {
                   <div className="indicator-pills mono">
                     <span className="pill">RSI {selectedMarket.rsi14}</span>
                     <span className="pill">Vol {selectedMarket.volumeRatio}x</span>
-                    <span className="pill">
-                      FVG {struct?.fvgCount ?? 0}
-                    </span>
+                    <span className="pill">FVG {struct?.fvgCount ?? 0}</span>
                     <span className={`signal-tag sig-${selectedMarket.signal}`}>
                       Score {selectedMarket.compositeScore >= 0 ? '+' : ''}
                       {selectedMarket.compositeScore}
@@ -501,13 +661,67 @@ export function App() {
                   </div>
                 </div>
 
-                {/* SMC + 6-Gate Structure Checklist + Machine Surge Radar */}
+                {/* 2×2 Live Strategy Inspector Grid */}
                 {struct && surge && smc && (
-                  <div className="dual-engine-strip three">
-                    <div className="checklist-box">
+                  <div className="strategy-inspector-grid">
+                    {/* Card 1: 短線狙擊 1H */}
+                    <div className={`checklist-box inspector-card ${scalp?.ready ? 'card-ready-scalp' : ''}`}>
                       <div className="checklist-head">
-                        <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                          SMC 聰明錢（{smc.passedCount}/5）
+                        <span className="inspector-title">
+                          <Zap size={12} className="text-electric" />
+                          <span>短線狙擊</span>
+                          <span className="tf-badge mono">1H</span>
+                          <span className="mono text-muted" style={{ fontSize: 10 }}>
+                            {scalp?.passedCount ?? 0}/5
+                          </span>
+                          {scalp?.side ? (
+                            <span className={`side-badge side-${scalp.side}`}>{scalp.side}</span>
+                          ) : (
+                            <span className="side-badge side-NEUTRAL">NEUTRAL</span>
+                          )}
+                        </span>
+                        <span className="inspector-right">
+                          {scalp && Number.isFinite(scalp.atrPct) && (
+                            <span className="atr-pill mono">ATR {scalp.atrPct.toFixed(2)}%</span>
+                          )}
+                          <span
+                            className={`mono ${scalp?.ready ? 'text-green' : 'text-muted'}`}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                          >
+                            {scalp?.ready ? (
+                              <>
+                                <Check size={11} /> 齊勾
+                              </>
+                            ) : (
+                              <>
+                                <Lock size={10} /> 未齊
+                              </>
+                            )}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="gates-grid gates-5">
+                        {(scalp?.gates ?? []).map((g) => (
+                          <div key={g.label} className={`gate-chip ${g.passed ? 'passed' : ''}`} title={g.detail}>
+                            {g.passed ? <Check size={10} /> : null}
+                            <span>{g.label.split(' ')[0]}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="gate-detail" title={scalp?.detail ?? ''}>
+                        {scalp?.detail || '等待 1H 短線訊號掃描…'}
+                      </div>
+                    </div>
+
+                    {/* Card 2: SMC 聰明錢 4H */}
+                    <div className={`checklist-box inspector-card ${smc.ready ? 'card-ready' : ''}`}>
+                      <div className="checklist-head">
+                        <span className="inspector-title">
+                          <span>SMC 聰明錢</span>
+                          <span className="tf-badge mono">4H</span>
+                          <span className="mono text-muted" style={{ fontSize: 10 }}>
+                            {smc.passedCount}/5
+                          </span>
                           <span
                             className={`side-badge ${
                               smc.bias === 'bullish'
@@ -522,15 +736,15 @@ export function App() {
                         </span>
                         <span
                           className={`mono ${smc.ready ? 'text-green' : 'text-muted'}`}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
                         >
                           {smc.ready ? (
                             <>
-                              <Check size={12} /> 齊勾
+                              <Check size={11} /> 齊勾
                             </>
                           ) : (
                             <>
-                              <Lock size={11} /> 未齊
+                              <Lock size={10} /> 未齊
                             </>
                           )}
                         </span>
@@ -548,25 +762,30 @@ export function App() {
                       </div>
                     </div>
 
-                    <div className="checklist-box">
+                    {/* Card 3: 1-2-3 結構 4H */}
+                    <div className={`checklist-box inspector-card ${struct.readyToEnter ? 'card-ready' : ''}`}>
                       <div className="checklist-head">
-                        <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                          1-2-3 結構（{struct.passedCount}/6）
+                        <span className="inspector-title">
+                          <span>1-2-3 結構</span>
+                          <span className="tf-badge mono">4H</span>
+                          <span className="mono text-muted" style={{ fontSize: 10 }}>
+                            {struct.passedCount}/6
+                          </span>
                           {struct.side && (
                             <span className={`side-badge side-${struct.side}`}>{struct.side}</span>
                           )}
                         </span>
                         <span
                           className={`mono ${struct.readyToEnter ? 'text-green' : 'text-muted'}`}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
                         >
                           {struct.readyToEnter ? (
                             <>
-                              <Check size={12} /> 齊勾
+                              <Check size={11} /> 齊勾
                             </>
                           ) : (
                             <>
-                              <Lock size={11} /> 未齊
+                              <Lock size={10} /> 未齊
                             </>
                           )}
                         </span>
@@ -588,16 +807,18 @@ export function App() {
                       </div>
                     </div>
 
-                    <div className="surge-box">
+                    {/* Card 4: 爆升壓縮 1D */}
+                    <div className={`surge-box inspector-card ${surge.isSurging ? 'card-ready-surge' : ''}`}>
                       <div className="checklist-head">
-                        <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <span className="inspector-title">
                           <Flame
                             size={12}
                             className={
                               surge.isSurging ? (surgeDir === 'SHORT' ? 'text-short' : 'text-amber') : 'text-muted'
                             }
                           />
-                          爆升雷達
+                          <span>爆升壓縮</span>
+                          <span className="tf-badge mono">1D</span>
                           {surgeDir && (
                             <span className={`side-badge side-${surgeDir}`}>
                               {surgeDir === 'LONG' ? '▲ LONG' : '▼ SHORT'}
@@ -608,7 +829,7 @@ export function App() {
                           className={`mono ${
                             surge.isSurging ? (surgeDir === 'SHORT' ? 'text-short' : 'text-amber') : 'text-muted'
                           }`}
-                          style={{ fontWeight: 700 }}
+                          style={{ fontWeight: 700, fontSize: 11 }}
                         >
                           {surge.surgeScore}/100 {surge.isSurging ? (surgeDir === 'SHORT' ? '⚡ 跌破' : '🔥 突破') : ''}
                         </span>
@@ -619,16 +840,7 @@ export function App() {
                           style={{ width: `${Math.min(100, surge.surgeScore)}%` }}
                         />
                       </div>
-                      <div
-                        className="text-muted"
-                        style={{
-                          fontSize: 10,
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                        }}
-                        title={surge.reason}
-                      >
+                      <div className="gate-detail" title={surge.reason}>
                         {surge.reason}
                       </div>
                     </div>
@@ -731,54 +943,47 @@ export function App() {
           <div className="panel-header">
             <div className="panel-title">
               <Radar size={14} className="text-cyan" />
-              {state.markets.length} 市場實時掃描器（結構 ＋ 爆升 ＋ 新聞）
+              {state.markets.length} 市場實時掃描器（短炒 ＋ SMC ＋ 結構 ＋ 爆升）
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="panel-header-actions">
               <input
                 type="text"
                 placeholder="搜尋標的..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                style={{
-                  background: '#080b10',
-                  border: '1px solid var(--border-strong)',
-                  borderRadius: 6,
-                  padding: '3px 8px',
-                  color: 'var(--text-primary)',
-                  fontSize: 11,
-                  width: 115,
-                }}
+                className="scanner-search"
               />
               <div className="tab-group">
-              <button
-                className={`tab-btn ${marketFilter === 'all' ? 'active' : ''}`}
-                onClick={() => setMarketFilter('all')}
-              >
-                全部 ({state.markets.length})
-              </button>
-              <button
-                className={`tab-btn ${marketFilter === 'stock' ? 'active' : ''}`}
-                onClick={() => setMarketFilter('stock')}
-              >
-                美股 / ETF
-              </button>
-              <button
-                className={`tab-btn ${marketFilter === 'crypto' ? 'active' : ''}`}
-                onClick={() => setMarketFilter('crypto')}
-              >
-                Crypto 24/7
-              </button>
+                <button
+                  className={`tab-btn ${marketFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setMarketFilter('all')}
+                >
+                  全部 ({state.markets.length})
+                </button>
+                <button
+                  className={`tab-btn ${marketFilter === 'stock' ? 'active' : ''}`}
+                  onClick={() => setMarketFilter('stock')}
+                >
+                  美股 / ETF
+                </button>
+                <button
+                  className={`tab-btn ${marketFilter === 'crypto' ? 'active' : ''}`}
+                  onClick={() => setMarketFilter('crypto')}
+                >
+                  Crypto 24/7
+                </button>
               </div>
             </div>
           </div>
           <div className="table-wrap">
-            <table>
+            <table className="scanner-table">
               <thead>
                 <tr>
                   <th>標的</th>
                   <th>最新價</th>
                   <th>24h</th>
                   <th>走勢</th>
+                  <th title="1H 短線狙擊通過關卡數">短炒</th>
                   <th>SMC</th>
                   <th>結構</th>
                   <th>爆升</th>
@@ -811,6 +1016,19 @@ export function App() {
                     </td>
                     <td>
                       <Sparkline points={m.sparkline} positive={m.change24hPct >= 0} />
+                    </td>
+                    <td
+                      className={
+                        m.scalp?.ready
+                          ? 'text-electric'
+                          : (m.scalp?.passedCount ?? 0) >= 4
+                            ? 'text-cyan'
+                            : 'text-muted'
+                      }
+                      style={{ fontWeight: (m.scalp?.passedCount ?? 0) >= 4 ? 700 : 400 }}
+                      title={m.scalp?.detail ?? ''}
+                    >
+                      {m.scalp?.passedCount ?? 0}/5
                     </td>
                     <td className={(m.smc?.passedCount ?? 0) >= 4 ? 'text-green' : 'text-muted'}>
                       {m.smc?.passedCount ?? 0}/5
@@ -867,14 +1085,36 @@ export function App() {
             </div>
           </div>
 
+          {/* Strategy Filter Chips */}
+          <div className="filter-chip-bar">
+            {LEDGER_FILTER_CHIPS.map((chip) => {
+              const active = ledgerFilter === chip.id;
+              const count = ledgerCounts[chip.id];
+              return (
+                <button
+                  key={chip.id}
+                  className={`filter-chip ${active ? 'active' : ''} ${
+                    chip.id !== 'ALL' ? `filter-chip-${chip.id}` : ''
+                  }`}
+                  onClick={() => setLedgerFilter(chip.id)}
+                >
+                  <span>{chip.label}</span>
+                  <span className="filter-chip-count mono">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <div className="table-wrap">
             {bottomTab === 'positions' ? (
-              state.positions.length === 0 ? (
-                <div className="text-muted" style={{ padding: 20 }}>
-                  暫時未有持倉。4 個策略會於已收線 4H／1D K 棒雙向掃描 {state.markets.length} 個市場，只要訊號齊勾就會入場（每筆冒 {(state.riskConfig.riskPerTradePct * 100).toFixed(1)}% 風險，並以 ATR 移動止盈追蹤套現）。
+              filteredPositions.length === 0 ? (
+                <div className="text-muted" style={{ padding: 20, lineHeight: 1.6 }}>
+                  {state.positions.length === 0
+                    ? `暫時未有持倉。${AUTO_STRATEGIES.length} 個策略會於已收線 1H／4H／1D K 棒雙向掃描 ${state.markets.length} 個市場，只要訊號齊勾就會入場（每筆冒 ${(state.riskConfig.riskPerTradePct * 100).toFixed(1)}% 風險，並以 ATR 移動止盈追蹤套現）。`
+                    : '此策略目前沒有進行中持倉。'}
                 </div>
               ) : (
-                <table>
+                <table className="positions-table">
                   <thead>
                     <tr>
                       <th>標的 / 策略</th>
@@ -886,7 +1126,7 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody className="mono">
-                    {state.positions.map((p) => (
+                    {filteredPositions.map((p) => (
                       <tr
                         key={p.id}
                         className="clickable-row"
@@ -912,6 +1152,7 @@ export function App() {
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
+                              marginTop: 2,
                             }}
                             title={p.thesis}
                           >
@@ -923,6 +1164,7 @@ export function App() {
                           <div className="text-muted">{formatPrice(p.currentPrice)}</div>
                         </td>
                         <td
+                          className="sl-trail-cell"
                           title={
                             p.trailActivatePrice
                               ? `止損 ${formatPrice(p.stopLossPrice)} · 移動止盈啟動價 ${formatPrice(p.trailActivatePrice)}（追蹤距離 ${formatPrice(p.trailDist ?? 0)}）· 極限封頂 ${formatPrice(p.takeProfitPrice)}`
@@ -948,8 +1190,11 @@ export function App() {
                                 : `啟動 ${formatPrice(p.trailActivatePrice)}`}
                             </div>
                           ) : (
-                            <div className="text-green">TP {formatPrice(p.takeProfitPrice)}</div>
+                            <div className="text-green" style={{ fontSize: 10 }}>
+                              TP {formatPrice(p.takeProfitPrice)}
+                            </div>
                           )}
+                          <RMultipleBar position={p} />
                         </td>
                         <td>{formatMoney(p.marketValue)}</td>
                         <td className={p.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>
@@ -976,9 +1221,9 @@ export function App() {
                   </tbody>
                 </table>
               )
-            ) : state.trades.length === 0 ? (
+            ) : filteredTrades.length === 0 ? (
               <div className="text-muted" style={{ padding: 20 }}>
-                暫時未有成交紀錄。
+                {state.trades.length === 0 ? '暫時未有成交紀錄。' : '此策略目前沒有成交紀錄。'}
               </div>
             ) : (
               <table>
@@ -993,19 +1238,21 @@ export function App() {
                   </tr>
                 </thead>
                 <tbody className="mono">
-                  {state.trades.map((t) => (
+                  {filteredTrades.map((t) => (
                     <tr key={t.id}>
                       <td className="text-muted">{formatTime(t.timestamp)}</td>
                       <td>
-                        <span
-                          className={`signal-tag act-${t.action}`}
-                          title={ACTION_TITLES[t.action] ?? t.action}
-                        >
-                          {t.action}
-                        </span>{' '}
-                        <span className={`strat-badge strat-${t.strategy}`}>
-                          {strategyLabel(t.strategy)}
-                        </span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <span
+                            className={`signal-tag act-${t.action}`}
+                            title={ACTION_TITLES[t.action] ?? t.action}
+                          >
+                            {t.action}
+                          </span>
+                          <span className={`strat-badge strat-${t.strategy}`}>
+                            {strategyLabel(t.strategy)}
+                          </span>
+                        </div>
                       </td>
                       <td style={{ fontWeight: 600 }}>{t.symbol}</td>
                       <td>{formatPrice(t.price)}</td>

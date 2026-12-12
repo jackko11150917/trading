@@ -2,16 +2,17 @@ export type AssetClass = 'stock' | 'crypto';
 export type BrokerMode = 'paper' | 'live_alpaca' | 'live_binance';
 export type AgentRole = 'scanner' | 'news' | 'brain' | 'risk' | 'executor';
 export type AgentStatus = 'idle' | 'scanning' | 'active' | 'blocked' | 'error';
-export type StrategyTag = 'SMC' | 'STRUCTURE_123' | 'SURGE_SCALP' | 'NEWS_CATALYST' | 'MANUAL';
-export type AutoStrategy = 'SMC' | 'STRUCTURE_123' | 'SURGE_SCALP' | 'NEWS_CATALYST';
+export type StrategyTag = 'SCALP_1H' | 'SMC' | 'STRUCTURE_123' | 'SURGE_SCALP' | 'NEWS_CATALYST' | 'MANUAL';
+export type AutoStrategy = 'SCALP_1H' | 'SMC' | 'STRUCTURE_123' | 'SURGE_SCALP' | 'NEWS_CATALYST';
 export type PositionSide = 'LONG' | 'SHORT';
 export type TradeAction = 'BUY' | 'SELL' | 'SHORT' | 'COVER';
 export type StrategyTimeframe = '15m' | '1h' | '4h' | '1d';
 export type BacktestRange = '6m' | '1y' | '2y';
 
-export const AUTO_STRATEGIES: AutoStrategy[] = ['SMC', 'STRUCTURE_123', 'SURGE_SCALP', 'NEWS_CATALYST'];
+export const AUTO_STRATEGIES: AutoStrategy[] = ['SCALP_1H', 'SMC', 'STRUCTURE_123', 'SURGE_SCALP', 'NEWS_CATALYST'];
 
 export const STRATEGY_LABELS: Record<StrategyTag, string> = {
+  SCALP_1H: '短線狙擊',
   SMC: 'SMC 聰明錢',
   STRUCTURE_123: '1-2-3 結構',
   SURGE_SCALP: '爆升快炒',
@@ -78,6 +79,19 @@ export interface SurgeMetrics {
   reason: string;
 }
 
+export interface ScalpAnalysis {
+  side?: PositionSide;
+  gates: GateCheck[]; // 5 gates
+  passedCount: number;
+  ready: boolean;
+  stop: number | null;
+  target: number | null;
+  trailDist?: number | null;
+  trailActivatePrice?: number | null;
+  atrPct: number;
+  detail: string;
+}
+
 export interface SmcAnalysis {
   bias: 'bullish' | 'bearish' | 'neutral';
   side?: PositionSide;
@@ -115,6 +129,7 @@ export interface MarketSnapshot {
   activeSignals: AutoStrategy[];
   marketOpen: boolean;
   sparkline: number[];
+  scalp: ScalpAnalysis;
   structure: StructureChecklist;
   surge: SurgeMetrics;
   smc: SmcAnalysis;
@@ -138,6 +153,7 @@ export interface NewsItem {
 export interface RiskConfig {
   initialCapital: number; // aggregate (derived)
   capitalPerStrategy: number;
+  enableScalpEngine: boolean;
   enableSmcEngine: boolean;
   enableStructureEngine: boolean;
   enableSurgeEngine: boolean;
@@ -206,6 +222,7 @@ export interface TradeExecution {
   side: PositionSide;
   action: TradeAction;
   reason:
+    | 'SCALP_1H_ENTRY'
     | 'SMC_ENTRY'
     | 'STRUCTURE_123'
     | 'SURGE_BREAKOUT'
@@ -270,6 +287,7 @@ export interface StrategyBacktestStats {
   avgLossPct: number;
   expectancyPct: number;
   maxDrawdownPct: number;
+  returnToDd: number;
   avgHoldBars: number;
   oosTrades: number;
   oosWinRate: number;

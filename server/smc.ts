@@ -2,18 +2,20 @@ import type { Candle, GateCheck, PositionSide, SmcAnalysis } from '../shared/typ
 import { calculateATR, calculateEMA } from './indicators.js';
 
 /**
- * Bidirectional 4H Smart Money Concepts (Institutional Liquidity Sweep & Same-Bar Reclaim):
+ * Bidirectional 4H Smart Money Concepts v2 (De-Noised Institutional Liquidity Sweep & Displacement Reclaim):
  *  ① 趨勢 (Trend Stack) – 4H EMA20 > EMA50 > EMA100 & price > EMA50 (LONG); mirror (SHORT)
- *  ② 放量 (Absorption)  – Current 4H bar volume >= 1.0x prior 20-bar mean volume
- *  ③ 掃流動性 (Sweep)   – Current 4H wick takes out prior 14-bar low (SSL) / high (BSL)
- *  ④ 收回 (Reclaim)     – Same-bar close reclaims inside swept level with directional close
- *  ⑤ 移動止盈 (Risk)    – 2.0 ATR initial stop (0.5%–14%), 8R cap, 2.0 ATR Chandelier trail @ 1.2R
+ *  ② 吸收量 (Absorption) – Current 4H bar volume >= 1.5x prior 20-bar mean volume
+ *  ③ 掃流動性 (Sweep)   – Current 4H wick takes out prior 12-bar low (SSL) / high (BSL)
+ *  ④ 實體收回 (Reclaim) – Same-bar close reclaims swept level + directional close + bodyRatio >= 45%
+ *  ⑤ ATR追蹤 (Risk)     – 4H ATR% <= 4.0% volatility cap + 2.0 ATR stop [0.5%, 14%] + 8R cap + 2.0 ATR trail @ 1.2R
  */
 
 const EMA_SLOW = 100;
-const SWEEP_LOOKBACK = 14;
+const SWEEP_LOOKBACK = 12;
 const VOL_LOOKBACK = 20;
-const MIN_VOL_MULT = 1.0;
+const MIN_VOL_MULT = 1.5;
+const MIN_BODY_RATIO = 0.45;
+const MAX_ATR_PCT = 4.0;
 const STOP_ATR = 2.0;
 const TRAIL_ATR = 2.0;
 const TRAIL_ACT_R = 1.2;
@@ -48,8 +50,9 @@ function empty(
   };
 }
 
-export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
+export function analyzeSmc(c4hRaw: Candle[], price: number): SmcAnalysis {
   const pending = (label: string, detail: string) => gate(false, label, detail);
+  const c4h = c4hRaw.length > 160 ? c4hRaw.slice(-160) : c4hRaw;
   const n = c4h.length;
 
   if (!(price > 0) || n < MIN_BARS) {
@@ -57,7 +60,7 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
       pending('① 趨勢', '數據不足'),
       pending('② 吸收量', '數據不足'),
       pending('③ 掃流動性', '數據不足'),
-      pending('④ 即時收回', '數據不足'),
+      pending('④ 實體收回', '數據不足'),
       pending('⑤ ATR 追蹤', '數據不足'),
     ]);
   }
@@ -88,7 +91,7 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
       g1,
       pending('② 吸收量', '等待 4H 趨勢排列'),
       pending('③ 掃流動性', '等待 4H 趨勢排列'),
-      pending('④ 即時收回', '等待 4H 趨勢排列'),
+      pending('④ 實體收回', '等待 4H 趨勢排列'),
       pending('⑤ ATR 追蹤', '等待 4H 趨勢排列'),
     ]);
   }
@@ -102,7 +105,7 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
         g1,
         pending('② 吸收量', '波動率不足'),
         pending('③ 掃流動性', '波動率不足'),
-        pending('④ 即時收回', '波動率不足'),
+        pending('④ 實體收回', '波動率不足'),
         pending('⑤ ATR 追蹤', '波動率不足'),
       ],
       side
@@ -111,7 +114,7 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
 
   const cur = c4h[n - 1];
 
-  // ② Institutional Absorption Volume (>= 1.0x 20-bar mean volume)
+  // ② Institutional Absorption Volume (>= 1.5x 20-bar mean volume)
   let volSum = 0;
   for (let k = n - 1 - VOL_LOOKBACK; k < n - 1; k++) volSum += c4h[k].volume;
   const avgVol = volSum / VOL_LOOKBACK;
@@ -121,11 +124,15 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
     volOk,
     '② 吸收量',
     volOk
-      ? `成交量達 20 根均量 ${volRatio.toFixed(2)}x（機構吸收確認）`
+      ? `成交量達 20 根均量 ${volRatio.toFixed(2)}x（機構放量確認 ≥${MIN_VOL_MULT.toFixed(1)}x）`
       : `成交量僅 ${volRatio.toFixed(2)}x 均量（需 ≥${MIN_VOL_MULT.toFixed(1)}x）`
   );
 
-  // ③ 14-Bar Liquidity Sweep (SSL/BSL) & ④ Same-Bar Reclaim + Directional Close
+  // ③ 12-Bar Liquidity Sweep (SSL/BSL) & ④ Same-Bar Displacement Reclaim (bodyRatio >= 45%)
+  const rng = cur.high - cur.low;
+  const bodyRatio = rng > 0 ? Math.abs(cur.close - cur.open) / rng : 0;
+  const bodyOk = rng > 0 && bodyRatio >= MIN_BODY_RATIO;
+
   let sweptLevel: number;
   let sweepExtreme: number;
   let swept: boolean;
@@ -139,7 +146,7 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
     sweptLevel = priorLow;
     sweepExtreme = cur.low;
     swept = cur.low < priorLow;
-    reclaimed = swept && cur.close > priorLow && cur.close > cur.open;
+    reclaimed = swept && cur.close > priorLow && cur.close > cur.open && bodyOk;
   } else {
     let priorHigh = -Infinity;
     for (let k = n - 1 - SWEEP_LOOKBACK; k < n - 1; k++) {
@@ -148,7 +155,7 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
     sweptLevel = priorHigh;
     sweepExtreme = cur.high;
     swept = cur.high > priorHigh;
-    reclaimed = swept && cur.close < priorHigh && cur.close < cur.open;
+    reclaimed = swept && cur.close < priorHigh && cur.close < cur.open && bodyOk;
   }
 
   const g3 = gate(
@@ -156,26 +163,30 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
     '③ 掃流動性',
     swept
       ? isLong
-        ? `下影掃穿 14 根低點 $${sweptLevel.toFixed(2)}（觸及 $${sweepExtreme.toFixed(2)}）`
-        : `上影掃穿 14 根高點 $${sweptLevel.toFixed(2)}（觸及 $${sweepExtreme.toFixed(2)}）`
+        ? `下影掃穿 ${SWEEP_LOOKBACK} 根低點 $${sweptLevel.toFixed(2)}（觸及 $${sweepExtreme.toFixed(2)}）`
+        : `上影掃穿 ${SWEEP_LOOKBACK} 根高點 $${sweptLevel.toFixed(2)}（觸及 $${sweepExtreme.toFixed(2)}）`
       : isLong
-        ? `未掃穿 14 根賣方流動性低點 $${sweptLevel.toFixed(2)}`
-        : `未掃穿 14 根買方流動性高點 $${sweptLevel.toFixed(2)}`
+        ? `未掃穿 ${SWEEP_LOOKBACK} 根賣方流動性低點 $${sweptLevel.toFixed(2)}`
+        : `未掃穿 ${SWEEP_LOOKBACK} 根買方流動性高點 $${sweptLevel.toFixed(2)}`
   );
 
   const g4 = gate(
     reclaimed,
-    '④ 即時收回',
+    '④ 實體收回',
     reclaimed
       ? isLong
-        ? `同根 4H 收陽收回 $${sweptLevel.toFixed(2)} 上方`
-        : `同根 4H 收陰壓回 $${sweptLevel.toFixed(2)} 下方`
-      : swept
-        ? '已掃穿但未同根收線收回（防假突破）'
-        : '等待掃穿流動性後同根收回'
+        ? `同根 4H 實體 ${(bodyRatio * 100).toFixed(0)}% 收陽收回 $${sweptLevel.toFixed(2)} 上方`
+        : `同根 4H 實體 ${(bodyRatio * 100).toFixed(0)}% 收陰壓回 $${sweptLevel.toFixed(2)} 下方`
+      : swept && !bodyOk
+        ? `已掃穿但實體僅 ${(bodyRatio * 100).toFixed(0)}%（需 ≥45% 機構位移）`
+        : swept
+          ? '已掃穿但未同根收線收回（防假突破）'
+          : '等待掃穿流動性後同根實體收回'
   );
 
-  // ⑤ 2.0 ATR Stop & 8R Cap + 2.0 ATR Chandelier Trail @ 1.2R
+  // ⑤ 4H ATR% <= 4.0% Cap + 2.0 ATR Stop [0.5%, 14%] + 8R Cap + 2.0 ATR Chandelier Trail @ 1.2R
+  const atrPct = (atr / price) * 100;
+  const atrCapOk = atrPct <= MAX_ATR_PCT;
   const stop = isLong ? price - STOP_ATR * atr : price + STOP_ATR * atr;
   const risk = Math.abs(price - stop);
   const stopPct = risk / price;
@@ -188,14 +199,16 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
   const validBounds = isLong
     ? stop > 0 && target > 0 && stop < price * 0.9975 && stop > price * 0.78 && target > price * 1.003
     : stop > 0 && target > 0 && stop > price * 1.0025 && stop < price * 1.22 && target < price * 0.997;
-  const riskOk = stopPct >= 0.005 && stopPct <= 0.14 && validBounds;
+  const riskOk = atrCapOk && stopPct >= 0.005 && stopPct <= 0.14 && validBounds;
 
   const g5 = gate(
     riskOk,
     '⑤ ATR 追蹤',
     riskOk
-      ? `2.0 ATR 止損 ${(stopPct * 100).toFixed(2)}% · 1.2R 啟動 2.0 ATR 移動止盈`
-      : `止損距離 ${(stopPct * 100).toFixed(2)}% 超出 [0.5%, 14%] 範圍`
+      ? `ATR ${atrPct.toFixed(2)}% (≤4%) · 2.0 ATR 止損 ${(stopPct * 100).toFixed(2)}% · 1.2R 啟動追蹤`
+      : !atrCapOk
+        ? `4H ATR ${atrPct.toFixed(2)}% 過熱（上限 ${MAX_ATR_PCT.toFixed(1)}%）`
+        : `止損距離 ${(stopPct * 100).toFixed(2)}% 超出 [0.5%, 14%] 範圍`
   );
 
   const gates = [g1, g2, g3, g4, g5];
@@ -219,7 +232,7 @@ export function analyzeSmc(c4h: Candle[], price: number): SmcAnalysis {
     trailActivatePrice,
     rr: TARGET_R,
     detail: ready
-      ? `4H SMC ${side} 掃流動性即時收回（${volRatio.toFixed(1)}x Vol，2.0 ATR 止損＋移動止盈）`
+      ? `4H SMC ${side} 掃流動性位移收回（${volRatio.toFixed(1)}x Vol · 實體 ${(bodyRatio * 100).toFixed(0)}% · 2.0 ATR 追蹤）`
       : gates.find((g) => !g.passed)?.detail ?? '',
   };
 }

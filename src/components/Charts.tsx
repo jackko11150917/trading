@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import {
   ColorType,
   createChart,
@@ -15,14 +15,18 @@ export function EquityChart({ data }: { data: EquityPoint[] }) {
     if (!containerRef.current) return;
     const chart = createChart(containerRef.current, {
       layout: {
-        background: { type: ColorType.Solid, color: '#0d1118' },
+        background: { type: ColorType.Solid, color: '#0c1017' },
         textColor: '#7f8ea3',
         fontFamily: 'JetBrains Mono, monospace',
         fontSize: 10,
       },
       grid: {
-        vertLines: { color: '#141b27' },
-        horzLines: { color: '#141b27' },
+        vertLines: { color: '#131b28' },
+        horzLines: { color: '#131b28' },
+      },
+      crosshair: {
+        vertLine: { color: 'rgba(56, 189, 248, 0.35)', labelBackgroundColor: '#1b2638' },
+        horzLine: { color: 'rgba(56, 189, 248, 0.35)', labelBackgroundColor: '#1b2638' },
       },
       rightPriceScale: {
         borderColor: '#1b2434',
@@ -112,14 +116,18 @@ export function CandleChart({
     if (!containerRef.current) return;
     const chart = createChart(containerRef.current, {
       layout: {
-        background: { type: ColorType.Solid, color: '#0d1118' },
+        background: { type: ColorType.Solid, color: '#0c1017' },
         textColor: '#7f8ea3',
         fontFamily: 'JetBrains Mono, monospace',
         fontSize: 10,
       },
       grid: {
-        vertLines: { color: '#141b27' },
-        horzLines: { color: '#141b27' },
+        vertLines: { color: '#131b28' },
+        horzLines: { color: '#131b28' },
+      },
+      crosshair: {
+        vertLine: { color: 'rgba(148, 163, 184, 0.3)', labelBackgroundColor: '#1b2638' },
+        horzLine: { color: 'rgba(148, 163, 184, 0.3)', labelBackgroundColor: '#1b2638' },
       },
       rightPriceScale: {
         borderColor: '#1b2434',
@@ -263,32 +271,36 @@ export function CandleChart({
     };
   }, [candles, positionSide, entryPrice, stopLossPrice, stopKind, trailActivatePrice, takeProfitPrice, supportZoneLow, supportZoneHigh, breakevenLocked, smcZoneLow, smcZoneHigh, smcSweepLow, smcBias]);
 
-  return <div ref={containerRef} style={{ width: '100%', height: 270 }} />;
+  return <div ref={containerRef} className="candle-chart-host" />;
 }
 
 export function Sparkline({ points, positive }: { points: number[]; positive: boolean }) {
+  const gradId = useId();
   if (points.length < 2) return null;
   const min = Math.min(...points);
   const max = Math.max(...points);
   const span = max - min || 1;
-  const w = 64;
-  const h = 20;
-  const coords = points
-    .map((p, i) => {
-      const x = (i / (points.length - 1)) * w;
-      const y = h - ((p - min) / span) * (h - 4) - 2;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
+  const w = 68;
+  const h = 22;
+  const coords = points.map((p, i) => {
+    const x = (i / (points.length - 1)) * w;
+    const y = h - ((p - min) / span) * (h - 5) - 2.5;
+    return { x, y };
+  });
+  const linePoints = coords.map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
+  const areaPoints = `0,${h} ${linePoints} ${w},${h}`;
+  const strokeColor = positive ? '#10b981' : '#ef4444';
 
   return (
-    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`}>
-      <polyline
-        fill="none"
-        stroke={positive ? '#10b981' : '#ef4444'}
-        strokeWidth="1.5"
-        points={coords}
-      />
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} style={{ display: 'block' }}>
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.28" />
+          <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <polygon fill={`url(#${gradId})`} points={areaPoints} />
+      <polyline fill="none" stroke={strokeColor} strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" points={linePoints} />
     </svg>
   );
 }

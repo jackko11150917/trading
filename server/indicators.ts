@@ -103,6 +103,31 @@ export function calculateROC(closes: number[], period: number): number {
   return prev > 0 ? ((curr - prev) / prev) * 100 : 0;
 }
 
+/** Kaufman Efficiency Ratio over the last `period` bars: |close[n-1] - close[n-1-period]| / sum(|delta close|). */
+export function calculateEfficiencyRatio(closes: number[], period = 20): number {
+  const n = closes.length;
+  if (n <= period) return 0;
+  const netMove = Math.abs(closes[n - 1] - closes[n - 1 - period]);
+  let pathLen = 0;
+  for (let k = n - period; k < n; k++) {
+    pathLen += Math.abs(closes[k] - closes[k - 1]);
+  }
+  return pathLen > 0 ? netMove / pathLen : 0;
+}
+
+/** Finite-window simple mean of True Range over the last `period` bars (zero warm-up drift). */
+export function meanTrueRange(candles: Candle[], period: number): number {
+  const n = candles.length;
+  if (n < period + 1) return 0;
+  let sum = 0;
+  for (let i = n - period; i < n; i++) {
+    const c = candles[i];
+    const pc = candles[i - 1].close;
+    sum += Math.max(c.high - c.low, Math.abs(c.high - pc), Math.abs(c.low - pc));
+  }
+  return sum / period;
+}
+
 /**
  * Shared Bidirectional HTF Daily Trend Gate (1D EMA20/EMA50 + 2-bar slope + ADX14 >= 20).
  * Returns 'LONG' in confirmed daily uptrend, 'SHORT' in confirmed daily downtrend, null in chop.

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { RotateCcw, Shield, X } from 'lucide-react';
-import type { RiskConfig } from '../../shared/types';
+import type { AutoStrategy, RiskConfig } from '../../shared/types';
+import { AUTO_STRATEGIES } from '../../shared/types';
 
 interface Props {
   config: RiskConfig;
@@ -10,6 +11,7 @@ interface Props {
 }
 
 export function RiskModal({ config, onClose, onSave, onReset }: Props) {
+  const [enableScalpEngine, setScalp] = useState(config.enableScalpEngine ?? true);
   const [enableSmcEngine, setSmc] = useState(config.enableSmcEngine);
   const [enableStructureEngine, setStructure] = useState(config.enableStructureEngine);
   const [enableSurgeEngine, setSurge] = useState(config.enableSurgeEngine);
@@ -32,6 +34,7 @@ export function RiskModal({ config, onClose, onSave, onReset }: Props) {
     setSaving(true);
     try {
       await onSave({
+        enableScalpEngine,
         enableSmcEngine,
         enableStructureEngine,
         enableSurgeEngine,
@@ -54,8 +57,23 @@ export function RiskModal({ config, onClose, onSave, onReset }: Props) {
     }
   };
 
+  const strategyToggle = (
+    checked: boolean,
+    set: (v: boolean) => void,
+    label: string,
+    tf: string,
+    strat: AutoStrategy
+  ) => (
+    <label className={`toggle-pill ${checked ? 'toggle-pill-active' : ''}`}>
+      <input type="checkbox" checked={checked} onChange={(e) => set(e.target.checked)} />
+      <span className={`strat-dot strat-dot-${strat}`} />
+      <span style={{ flex: 1 }}>{label}</span>
+      <span className="tf-badge mono">{tf}</span>
+    </label>
+  );
+
   const toggle = (checked: boolean, set: (v: boolean) => void, label: string) => (
-    <label className="toggle-pill">
+    <label className={`toggle-pill ${checked ? 'toggle-pill-active' : ''}`}>
       <input type="checkbox" checked={checked} onChange={(e) => set(e.target.checked)} />
       <span>{label}</span>
     </label>
@@ -67,19 +85,24 @@ export function RiskModal({ config, onClose, onSave, onReset }: Props) {
         <div className="panel-header">
           <div className="panel-title">
             <Shield size={15} className="text-cyan" />
-            策略與風控設定
+            策略與風控設定（{AUTO_STRATEGIES.length} 引擎）
           </div>
           <button className="btn btn-sm" onClick={onClose} aria-label="關閉">
             <X size={13} />
           </button>
         </div>
         <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div className="toggle-grid">
-            {toggle(enableSmcEngine, setSmc, 'SMC 聰明錢')}
-            {toggle(enableStructureEngine, setStructure, '1-2-3 結構')}
-            {toggle(enableSurgeEngine, setSurge, '爆升快炒')}
-            {toggle(enableMomentumEngine, setMomentum, '動能＋新聞')}
+          <div>
+            <div className="modal-section-label">策略開關</div>
+            <div className="toggle-grid toggle-strategies">
+              {strategyToggle(enableScalpEngine, setScalp, '短線狙擊 (1H)', '1H', 'SCALP_1H')}
+              {strategyToggle(enableSmcEngine, setSmc, 'SMC 聰明錢', '4H', 'SMC')}
+              {strategyToggle(enableStructureEngine, setStructure, '1-2-3 結構', '4H', 'STRUCTURE_123')}
+              {strategyToggle(enableSurgeEngine, setSurge, '爆升快炒', '1D', 'SURGE_SCALP')}
+              {strategyToggle(enableMomentumEngine, setMomentum, '動能＋新聞', '1D', 'NEWS_CATALYST')}
+            </div>
           </div>
+
           <div className="toggle-grid">
             {toggle(requireUptrendRegime, setRegime, '日線趨勢過濾（順勢多空，震盪觀望）')}
             {toggle(autoDisableLosers, setAutoDisable, '自動暫停未通過 IS+OOS 回測嘅策略')}
@@ -122,8 +145,8 @@ export function RiskModal({ config, onClose, onSave, onReset }: Props) {
               </div>
             </div>
           </div>
-          <div className="text-muted" style={{ fontSize: 11 }}>
-            4 個策略均於 1H 週期雙向運行（順勢做多／做空），採用結構或 ATR 動態止損並設止盈／移動止損。改完設定之後撳「重新回測」，就會用新參數重新驗證 IS＋OOS 表現。
+          <div className="text-muted" style={{ fontSize: 11, lineHeight: 1.55 }}>
+            {AUTO_STRATEGIES.length} 個策略各自 $10,000（預設每單冒 0.5% 風險、每策略上限 8 倉），於 1H／4H／1D 週期雙向運行（順勢做多／做空），採用結構或 ATR 動態止損並設移動止盈追蹤。改完設定之後撳「重新回測」，就會用新參數重新驗證 IS＋OOS 表現。
           </div>
 
           <div className="modal-footer-row">
@@ -139,7 +162,7 @@ export function RiskModal({ config, onClose, onSave, onReset }: Props) {
               }}
             >
               <RotateCcw size={13} />
-              重置 4 個模擬帳戶
+              重置 {AUTO_STRATEGIES.length} 個模擬帳戶
             </button>
           </div>
 

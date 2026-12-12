@@ -1,5 +1,6 @@
 import type { Candle, MarketSnapshot, StrategyTimeframe, WatchlistItem } from '../shared/types.js';
 import { computeTechnicalSignals } from './indicators.js';
+import { analyzeScalp1h } from './scalp.js';
 import { analyzeSmc } from './smc.js';
 import { isUsMarketOpen } from './strategies.js';
 import { detectSurge, evaluateStructureChecklist } from './structure.js';
@@ -88,24 +89,50 @@ export async function fetchBinanceKlines(
     .filter((c) => Number.isFinite(c.close) && c.close > 0);
 }
 
-/** Pages backwards through Binance klines to collect up to `totalBars` candles. */
+const BINANCE_INTERVAL_MS: Record<BinanceInterval, number> = {
+  '15m': 15 * 60_000,
+  '1h': 60 * 60_000,
+  '4h': 4 * 60 * 60_000,
+  '1d': 24 * 60 * 60_000,
+};
+
+/** Fetches up to `totalBars` Binance klines using bounded-parallel time windows for fast 2Y backtests. */
 export async function fetchBinanceHistory(
   binanceSymbol: string,
   interval: BinanceInterval,
   totalBars: number
 ): Promise<Candle[]> {
-  const out: Candle[] = [];
-  let endTime: number | undefined;
-  while (out.length < totalBars) {
-    const limit = Math.min(1000, totalBars - out.length);
+  if (totalBars <= 1000) {
+    return fetchBinanceKlines(binanceSymbol, interval, totalBars);
+  }
+
+  const stepMs = BINANCE_INTERVAL_MS[interval];
+  const pages = Math.ceil(totalBars / 1000);
+  const now = Date.now();
+  const windows = Array.from({ length: pages }, (_, p) => ({
+    startTime: now - (p + 1) * 1000 * stepMs,
+    endTime: p === 0 ? undefined : now - p * 1000 * stepMs,
+  }));
+
+  const batches = await mapWithConcurrency(windows, 4, async (win) => {
     const url =
-      `${BINANCE_BASE}/api/v3/klines?symbol=${binanceSymbol}&interval=${interval}&limit=${limit}` +
-      (endTime ? `&endTime=${endTime}` : '');
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    if (!res.ok) throw new Error(`Binance klines HTTP ${res.status}`);
+      `${BINANCE_BASE}/api/v3/klines?symbol=${binanceSymbol}&interval=${interval}&limit=1000` +
+      `&startTime=${win.startTime}` +
+      (win.endTime !== undefined ? `&endTime=${win.endTime}` : '');
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        if (res.ok) break;
+        if (res.status !== 429 && res.status < 500) break;
+      } catch {
+        res = null;
+      }
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+    if (!res || !res.ok) throw new Error(`Binance klines HTTP ${res?.status ?? 0}`);
     const klines = (await res.json()) as Array<[number, string, string, string, string, string]>;
-    if (klines.length === 0) break;
-    const page = klines
+    return klines
       .map((k) => ({
         time: Math.floor(k[0] / 1000),
         open: Number(k[1]),
@@ -115,11 +142,14 @@ export async function fetchBinanceHistory(
         volume: Number(k[5]),
       }))
       .filter((c) => Number.isFinite(c.close) && c.close > 0);
-    out.unshift(...page);
-    endTime = klines[0][0] - 1;
-    if (klines.length < limit) break;
+  });
+
+  const byTime = new Map<number, Candle>();
+  for (const page of batches) {
+    for (const c of page) byTime.set(c.time, c);
   }
-  return out;
+  const sorted = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+  return sorted.length > totalBars ? sorted.slice(-totalBars) : sorted;
 }
 
 async function fetchBinance(item: WatchlistItem): Promise<RawMarketResult> {
@@ -323,7 +353,7 @@ async function fetchLive15m(item: WatchlistItem): Promise<RawMarketResult> {
 
 async function fetchOneMarket(item: WatchlistItem, _minSurgeScore: number): Promise<MarketSnapshot | null> {
   try {
-    // Skip unused 15m fetch during scans — all 4 strategies operate on 4H & 1D!
+    // Skip unused 15m fetch during scans — all 5 strategies operate on 1H, 4H & 1D!
     const [candles1d, candles1h] = await Promise.all([
       getHigherTimeframeCandles(item, '1d'),
       getHigherTimeframeCandles(item, '1h'),
@@ -349,7 +379,8 @@ async function fetchOneMarket(item: WatchlistItem, _minSurgeScore: number): Prom
       candleCache4h.get(item.symbol)?.candles ?? aggregate4hCandles(candles1h).slice(-LIVE_4H_BARS);
 
     const tech = computeTechnicalSignals(candles1h.length >= 22 ? candles1h : candles1d, change24hPct);
-    const structure = evaluateStructureChecklist(candles4h, price);
+    const scalp = analyzeScalp1h(candles1h, candles1d, price);
+    const structure = evaluateStructureChecklist(candles4h, candles1d, price);
     const surge = detectSurge(candles1d, price);
     const smc = analyzeSmc(candles4h, price);
 
@@ -373,6 +404,7 @@ async function fetchOneMarket(item: WatchlistItem, _minSurgeScore: number): Prom
       activeSignals: [],
       marketOpen: item.assetClass === 'crypto' ? true : isUsMarketOpen(),
       sparkline: tech.sparkline,
+      scalp,
       structure,
       surge,
       smc,
@@ -402,7 +434,7 @@ export async function mapWithConcurrency<T, R>(
 }
 
 export async function fetchAllMarkets(minSurgeScore = 62): Promise<MarketSnapshot[]> {
-  const results = await mapWithConcurrency(WATCHLIST, 10, (item) =>
+  const results = await mapWithConcurrency(WATCHLIST, 16, (item) =>
     fetchOneMarket(item, minSurgeScore)
   );
   return results.filter((m): m is MarketSnapshot => m !== null);

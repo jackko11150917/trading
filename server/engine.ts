@@ -1,6 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type {
   AgentLogEntry,
   AgentRole,
@@ -32,9 +30,7 @@ import {
 } from './strategies.js';
 import { WATCHLIST } from './watchlist.js';
 
-const SCHEMA_VERSION = 4;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STATE_FILE = path.join(DATA_DIR, 'desk-state-v4.json');
+const SCHEMA_VERSION = 5;
 const BACKTEST_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 export function isStrategyQualified(r: StrategyBacktestStats): boolean {
@@ -45,6 +41,7 @@ export function isStrategyQualified(r: StrategyBacktestStats): boolean {
 }
 
 const ENTRY_REASON: Record<AutoStrategy, TradeExecution['reason']> = {
+  SCALP_1H: 'SCALP_1H_ENTRY',
   SMC: 'SMC_ENTRY',
   STRUCTURE_123: 'STRUCTURE_123',
   SURGE_SCALP: 'SURGE_BREAKOUT',
@@ -52,18 +49,19 @@ const ENTRY_REASON: Record<AutoStrategy, TradeExecution['reason']> = {
 };
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
-  initialCapital: 40000,
+  initialCapital: 50000,
   capitalPerStrategy: 10000,
+  enableScalpEngine: true,
   enableSmcEngine: true,
   enableStructureEngine: true,
   enableSurgeEngine: true,
   enableMomentumEngine: true,
   autoDisableLosers: true, // only genuinely profitable (overall + OOS) strategies trade live in paper mode
   requireUptrendRegime: true,
-  riskPerTradePct: 0.01,
+  riskPerTradePct: 0.005,
   maxPositionPct: 0.25,
   surgePositionPct: 0.1,
-  maxOpenPositions: 5,
+  maxOpenPositions: 8,
   stopLossPct: 0.04,
   surgeStopLossPct: 0.022,
   takeProfitPct: 0.08,
@@ -89,6 +87,8 @@ function todayKey(): string {
 
 function strategyEnabled(cfg: RiskConfig, s: AutoStrategy): boolean {
   switch (s) {
+    case 'SCALP_1H':
+      return cfg.enableScalpEngine;
     case 'SMC':
       return cfg.enableSmcEngine;
     case 'STRUCTURE_123':
@@ -137,10 +137,10 @@ function createInitialAgents(): DeskState['agents'] {
     updatedAt: ts,
   });
   return {
-    scanner: mk('scanner', 'Market Scanner', 'Awaiting 1D/4H/1H/15m sweep', '0 symbols'),
+    scanner: mk('scanner', 'Market Scanner', `Awaiting 1D/4H/1H sweep (${WATCHLIST.length} markets)`, '0 symbols'),
     news: mk('news', 'News Catalyst', 'Ready to parse live feeds', '0 headlines'),
-    brain: mk('brain', 'Strategy Arena', '4 策略並行：SMC / 1-2-3 / 爆升 / 動能', '0 setups'),
-    risk: mk('risk', 'Risk Guard', '每筆冒 1% 風險 · 輸錢策略自動暫停', '-5.0% daily cap', 'active'),
+    brain: mk('brain', 'Strategy Arena', '5 策略並行：短線狙擊 / SMC / 1-2-3 / 爆升 / 動能', '0 setups'),
+    risk: mk('risk', 'Risk Guard', '每筆冒 0.5% 風險 · 輸錢策略自動暫停', '-5.0% daily cap', 'active'),
     executor: mk('executor', 'Order Executor', 'Paper broker connected', '0 fills'),
   };
 }
@@ -189,7 +189,7 @@ function createInitialState(cfg: RiskConfig = DEFAULT_RISK_CONFIG): DeskState {
         timestamp: nowIso(),
         agent: 'brain',
         level: 'info',
-        message: `Strategy Arena 啟動：4 個策略各自 $${cfg.capitalPerStrategy.toLocaleString()} 模擬本金，每筆冒 ${(cfg.riskPerTradePct * 100).toFixed(1)}% 風險。`,
+        message: `Strategy Arena 啟動：${AUTO_STRATEGIES.length} 個策略各自 $${cfg.capitalPerStrategy.toLocaleString()} 模擬本金，每筆冒 ${(cfg.riskPerTradePct * 100).toFixed(1)}% 風險。`,
       },
     ],
     equityCurve: [{ time: ts, equity: total, cash: total, realizedPnl: 0 }],
@@ -388,7 +388,7 @@ export class TradingEngine {
       results: prev?.results ?? {},
       notes: prev?.notes ?? [],
     };
-    this.addLog('brain', 'info', `開始 ${targetRange.toUpperCase()} 歷史回測：下載全市場 4H/1D K 線並回放 4 個雙向策略...`);
+    this.addLog('brain', 'info', `開始 ${targetRange.toUpperCase()} 歷史回測：下載全市場 1H/4H/1D K 線並回放 ${AUTO_STRATEGIES.length} 個雙向策略...`);
     this.emit();
 
     try {
@@ -794,7 +794,7 @@ export class TradingEngine {
       }
 
       // 1. Markets
-      this.setAgent('scanner', 'scanning', 'Scanning 1D / 4H / 1H / 15m across 18 markets', `${this.state.markets.length} symbols`);
+      this.setAgent('scanner', 'scanning', `Scanning 1D / 4H / 1H across ${WATCHLIST.length} markets`, `${this.state.markets.length} symbols`);
       const markets = await fetchAllMarkets(cfg.minSurgeScore);
       if (markets.length === 0) {
         this.setAgent('scanner', 'error', 'Market feed temporarily unreachable', '0 symbols');
@@ -892,12 +892,18 @@ export class TradingEngine {
         this.state.circuitBreakerTripped ? 'blocked' : 'active',
         this.state.circuitBreakerTripped
           ? this.state.circuitBreakerReason ?? '熔斷'
-          : `${activeBooks.length}/4 策略可開倉 · 今日 ${this.state.dailyPnlPct >= 0 ? '+' : ''}${this.state.dailyPnlPct}%`,
+          : `${activeBooks.length}/${AUTO_STRATEGIES.length} 策略可開倉 · 今日 ${this.state.dailyPnlPct >= 0 ? '+' : ''}${this.state.dailyPnlPct}%`,
         `-${dailyLimitPct.toFixed(1)}% daily cap`
       );
 
       // 6. Entries — every strategy evaluates every market independently
-      const signalCount: Record<AutoStrategy, number> = { SMC: 0, STRUCTURE_123: 0, SURGE_SCALP: 0, NEWS_CATALYST: 0 };
+      const signalCount: Record<AutoStrategy, number> = {
+        SCALP_1H: 0,
+        SMC: 0,
+        STRUCTURE_123: 0,
+        SURGE_SCALP: 0,
+        NEWS_CATALYST: 0,
+      };
       const plans: Array<{ market: MarketSnapshot; signal: EntrySignal }> = [];
 
       for (const m of markets) {
@@ -943,7 +949,7 @@ export class TradingEngine {
       this.setAgent(
         'brain',
         'active',
-        `訊號：SMC ${signalCount.SMC} · 1-2-3 ${signalCount.STRUCTURE_123} · 爆升 ${signalCount.SURGE_SCALP} · 動能 ${signalCount.NEWS_CATALYST}`,
+        `訊號：短線 ${signalCount.SCALP_1H} · SMC ${signalCount.SMC} · 1-2-3 ${signalCount.STRUCTURE_123} · 爆升 ${signalCount.SURGE_SCALP} · 動能 ${signalCount.NEWS_CATALYST}`,
         `${plans.length} 可執行`
       );
 

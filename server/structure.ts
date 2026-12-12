@@ -5,10 +5,17 @@ import type {
   StructureChecklist,
   SurgeMetrics,
 } from '../shared/types.js';
-import { calculateATR, calculateEMA } from './indicators.js';
+import {
+  calculateADX,
+  calculateATR,
+  calculateEMA,
+  calculateEMASeries,
+  calculateEfficiencyRatio,
+  meanTrueRange,
+} from './indicators.js';
 
 // =========================================================================
-// Bidirectional 4H STRUCTURE_123 (Impulse -> Higher-Low/Lower-High Pullback -> Vol Breakout)
+// Bidirectional 4H + 1D STRUCTURE_123 v2 (Dual-TF Alignment + Kaufman ER + 2.0x Vol + Close Conviction)
 // =========================================================================
 
 const S123_EMA_SLOW = 100;
@@ -17,8 +24,11 @@ const S123_P1_WINDOW_MAX = 22;
 const S123_PB_BARS = 4;
 const S123_MIN_LEG_ATR = 2.0;
 const S123_MIN_PULL_ATR = 1.0;
+const S123_ER_PERIOD = 20;
+const S123_MIN_ER = 0.25;
 const S123_VOL_LOOKBACK = 20;
-const S123_MIN_VOL_MULT = 1.3;
+const S123_MIN_VOL_MULT = 2.0;
+const S123_MIN_CLOSE_POS = 0.65;
 const S123_STOP_ATR = 2.0;
 const S123_STRUCT_PAD_ATR = 0.3;
 const S123_TRAIL_ATR = 1.8;
@@ -64,12 +74,18 @@ function makeGate(passed: boolean, label: string, detail: string): GateCheck {
   return { passed, label, detail };
 }
 
-export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number): StructureChecklist {
+export function evaluateStructureChecklist(
+  c4hRaw: Candle[],
+  c1dRaw: Candle[],
+  currentPrice: number
+): StructureChecklist {
+  const c4h = c4hRaw.length > 160 ? c4hRaw.slice(-160) : c4hRaw;
+  const c1d = c1dRaw.length > 120 ? c1dRaw.slice(-120) : c1dRaw;
   const n = c4h.length;
   const stats = computeOverlapAndFvg(c4h, null);
 
-  if (!(currentPrice > 0) || n < S123_MIN_BARS) {
-    const direction = makeGate(false, '① 趨勢', `等待 ≥${S123_MIN_BARS} 根 4H K 線`);
+  if (!(currentPrice > 0) || n < S123_MIN_BARS || c1d.length < 55) {
+    const direction = makeGate(false, '① 雙週期趨勢', `等待 ≥${S123_MIN_BARS} 根 4H 與 ≥55 根 1D K 線`);
     const phase = makeGate(false, '② ①號點', '數據不足');
     const strength = makeGate(false, '③ 推力', '數據不足');
     const timeframe = makeGate(false, '④ ②號回踩', '數據不足');
@@ -95,7 +111,7 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
     };
   }
 
-  // ① 4H Institutional Trend Stack (EMA20 / EMA50 / EMA100 + price vs EMA50)
+  // ① Dual-Timeframe Institutional Trend Alignment (4H EMA20/50/100 + 1D EMA20/50)
   const closes = c4h.map((c) => c.close);
   const e20 = calculateEMA(closes, 20);
   const e50 = calculateEMA(closes, 50);
@@ -105,23 +121,36 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
   const side: PositionSide | undefined = isLong ? 'LONG' : isShort ? 'SHORT' : undefined;
   const sideStats = computeOverlapAndFvg(c4h, side ?? null);
 
+  const dc = c1d.map((c) => c.close);
+  const de20 = calculateEMA(dc, 20);
+  const de50 = calculateEMA(dc, 50);
+  const d1Aligned = isLong
+    ? de20 > de50 && currentPrice > de50
+    : isShort
+      ? de20 < de50 && currentPrice < de50
+      : false;
+
+  const dirOk = Boolean(side) && d1Aligned;
   const direction = makeGate(
-    isLong || isShort,
-    '① 趨勢',
-    isLong
-      ? '4H 多頭排列（EMA20>50>100，現價 > EMA50）'
-      : isShort
-        ? '4H 空頭排列（EMA20<50<100，現價 < EMA50）'
+    dirOk,
+    '① 雙週期趨勢',
+    dirOk
+      ? isLong
+        ? '4H＋1D 多頭共振（4H EMA20>50>100，1D EMA20>50）'
+        : '4H＋1D 空頭共振（4H EMA20<50<100，1D EMA20<50）'
+      : side
+        ? '4H 與 1D 日線方向未共振，等待順勢對齊'
         : '4H 均線未對齊，震盪市觀望'
   );
 
   const atr = calculateATR(c4h.slice(-30), 14);
-  if (!side || !(atr > 0)) {
-    const phase = makeGate(false, '② ①號點', '等待 4H 趨勢確立');
-    const strength = makeGate(false, '③ 推力', '等待 4H 趨勢確立');
-    const timeframe = makeGate(false, '④ ②號回踩', '等待 4H 趨勢確立');
-    const zone = makeGate(false, '⑤ 放量', '等待 4H 趨勢確立');
-    const pattern123 = makeGate(false, '⑥ ③號突破', '等待 4H 趨勢確立');
+  if (!dirOk || !(atr > 0)) {
+    const waitMsg = !dirOk ? '等待 4H＋1D 趨勢共振' : '4H 波動率數據異常';
+    const phase = makeGate(false, '② ①號點', waitMsg);
+    const strength = makeGate(false, '③ 推力', waitMsg);
+    const timeframe = makeGate(false, '④ ②號回踩', waitMsg);
+    const zone = makeGate(false, '⑤ 放量', waitMsg);
+    const pattern123 = makeGate(false, '⑥ ③號突破', waitMsg);
     const gates = [direction, phase, strength, timeframe, zone, pattern123];
     return {
       side,
@@ -144,12 +173,16 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
     };
   }
 
+  // Anti-chop Kaufman Efficiency Ratio (20-bar ER >= 0.25)
+  const er = calculateEfficiencyRatio(closes, S123_ER_PERIOD);
+  const erOk = er >= S123_MIN_ER;
+
   const i = n - 1;
   const cur = c4h[i];
   const prev = c4h[i - 1];
   const pb = S123_PB_BARS;
 
-  // ⑤ Institutional Volume Breakout (>= 1.3x 20-bar mean volume)
+  // ⑤ Institutional Breakout Volume (>= 2.0x 20-bar mean volume)
   let volSum = 0;
   for (let k = i - S123_VOL_LOOKBACK; k < i; k++) volSum += c4h[k].volume;
   const avgVol = volSum / S123_VOL_LOOKBACK;
@@ -159,9 +192,11 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
     volOk,
     '⑤ 放量',
     volOk
-      ? `突破量能 ${volRatio.toFixed(2)}x 均量（≥${S123_MIN_VOL_MULT}x）`
-      : `量能僅 ${volRatio.toFixed(2)}x（需 ≥${S123_MIN_VOL_MULT}x 機構放量）`
+      ? `突破量能 ${volRatio.toFixed(2)}x 均量（≥${S123_MIN_VOL_MULT.toFixed(1)}x 機構級）`
+      : `量能僅 ${volRatio.toFixed(2)}x（需 ≥${S123_MIN_VOL_MULT.toFixed(1)}x 機構放量）`
   );
+
+  const rng = cur.high - cur.low;
 
   if (isLong) {
     // ② Point 1 — confirmed swing high in [i - 22 .. i - 4], highest of prior 12 bars
@@ -190,7 +225,7 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
         : '尚未形成有效 4H ① 號擺動高點'
     );
 
-    // ③ Anchor 0 -> Point 1 impulse strength >= 2.0 ATR
+    // ③ Anchor 0 -> Point 1 impulse strength >= 2.0 ATR + Kaufman ER >= 0.25
     let anchorLow = Infinity;
     if (p1Idx !== -1) {
       for (let k = p1Idx - S123_P1_LOOKBACK; k < p1Idx; k++) {
@@ -198,13 +233,16 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
       }
     }
     const legAtr = p1Confirmed && Number.isFinite(anchorLow) ? (p1High - anchorLow) / atr : 0;
-    const strengthOk = p1Confirmed && p1High - anchorLow >= S123_MIN_LEG_ATR * atr;
+    const legOk = p1Confirmed && p1High - anchorLow >= S123_MIN_LEG_ATR * atr;
+    const strengthOk = legOk && erOk;
     const strength = makeGate(
       strengthOk,
       '③ 推力',
       strengthOk
-        ? `啟動推動腿 ${legAtr.toFixed(1)} ATR（≥${S123_MIN_LEG_ATR.toFixed(1)}）`
-        : `啟動腿僅 ${legAtr.toFixed(1)} ATR（需 ≥${S123_MIN_LEG_ATR.toFixed(1)} ATR）`
+        ? `推動腿 ${legAtr.toFixed(1)} ATR · 效率比 ER ${er.toFixed(2)}（順暢趨勢）`
+        : !erOk
+          ? `走勢震盪雜訊（ER ${er.toFixed(2)} < ${S123_MIN_ER}，防拉鋸）`
+          : `啟動腿僅 ${legAtr.toFixed(1)} ATR（需 ≥${S123_MIN_LEG_ATR.toFixed(1)} ATR）`
     );
 
     // ④ Point 2 — orderly Higher-Low pullback (> anchorLow, >= 1.0 ATR, no break above p1High)
@@ -233,12 +271,14 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
           : `等待深度 ≥1.0 ATR 且高於起漲點嘅 ② 號回踩`
     );
 
-    // ⑥ Point 3 — fresh close breaking 4-bar pullback ceiling + valid stop/Chandelier
+    // ⑥ Point 3 — fresh close breaking 4-bar ceiling + close conviction (>= 65%) + valid stop/Chandelier
     let trig = -Infinity;
     for (let k = i - pb; k < i; k++) {
       if (c4h[k].high > trig) trig = c4h[k].high;
     }
-    const freshBreak = cur.close > cur.open && cur.close > trig && prev.close <= trig;
+    const closePos = rng > 0 ? (cur.close - cur.low) / rng : 0;
+    const closeConvictionOk = rng > 0 && cur.close > cur.open && closePos >= S123_MIN_CLOSE_POS;
+    const freshBreak = closeConvictionOk && cur.close > trig && prev.close <= trig;
     const rawStop = Number.isFinite(p2Low)
       ? Math.min(p2Low - S123_STRUCT_PAD_ATR * atr, currentPrice - S123_STOP_ATR * atr)
       : null;
@@ -263,8 +303,8 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
       p123Ok,
       '⑥ ③號突破',
       p123Ok
-        ? `4H 1-2-3 多頭突破回踩通道 $${trig.toFixed(2)}（${volRatio.toFixed(1)}x Vol，止損 ${(stopPct * 100).toFixed(1)}%，1.8 ATR 追蹤）`
-        : `等待 4H 收陽突破近 ${pb} 根高點 $${trig.toFixed(2)}`
+        ? `4H 1-2-3 多頭突破 $${trig.toFixed(2)}（${volRatio.toFixed(1)}x Vol · 收於高區 ${(closePos * 100).toFixed(0)}% · 1.8 ATR 追蹤）`
+        : `等待 4H 強陽（收於上 35% 區間）突破近 ${pb} 根高點 $${trig.toFixed(2)}`
     );
 
     const gates = [direction, phase, strength, timeframe, zone, pattern123];
@@ -322,13 +362,16 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
       }
     }
     const legAtr = p1Confirmed && Number.isFinite(anchorHigh) ? (anchorHigh - p1Low) / atr : 0;
-    const strengthOk = p1Confirmed && anchorHigh - p1Low >= S123_MIN_LEG_ATR * atr;
+    const legOk = p1Confirmed && anchorHigh - p1Low >= S123_MIN_LEG_ATR * atr;
+    const strengthOk = legOk && erOk;
     const strength = makeGate(
       strengthOk,
       '③ 推力',
       strengthOk
-        ? `下殺推動腿 ${legAtr.toFixed(1)} ATR（≥${S123_MIN_LEG_ATR.toFixed(1)}）`
-        : `下殺腿僅 ${legAtr.toFixed(1)} ATR（需 ≥${S123_MIN_LEG_ATR.toFixed(1)} ATR）`
+        ? `下殺推動腿 ${legAtr.toFixed(1)} ATR · 效率比 ER ${er.toFixed(2)}（順暢跌勢）`
+        : !erOk
+          ? `走勢震盪雜訊（ER ${er.toFixed(2)} < ${S123_MIN_ER}，防拉鋸）`
+          : `下殺腿僅 ${legAtr.toFixed(1)} ATR（需 ≥${S123_MIN_LEG_ATR.toFixed(1)} ATR）`
     );
 
     let p2High = -Infinity;
@@ -360,7 +403,9 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
     for (let k = i - pb; k < i; k++) {
       if (c4h[k].low < trig) trig = c4h[k].low;
     }
-    const freshBreak = cur.close < cur.open && cur.close < trig && prev.close >= trig;
+    const closePos = rng > 0 ? (cur.high - cur.close) / rng : 0;
+    const closeConvictionOk = rng > 0 && cur.close < cur.open && closePos >= S123_MIN_CLOSE_POS;
+    const freshBreak = closeConvictionOk && cur.close < trig && prev.close >= trig;
     const rawStop = Number.isFinite(p2High)
       ? Math.max(p2High + S123_STRUCT_PAD_ATR * atr, currentPrice + S123_STOP_ATR * atr)
       : null;
@@ -386,8 +431,8 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
       p123Ok,
       '⑥ ③號突破',
       p123Ok
-        ? `4H 1-2-3 空頭跌破反彈通道 $${trig.toFixed(2)}（${volRatio.toFixed(1)}x Vol，止損 ${(stopPct * 100).toFixed(1)}%，1.8 ATR 追蹤）`
-        : `等待 4H 收陰跌破近 ${pb} 根低點 $${trig.toFixed(2)}`
+        ? `4H 1-2-3 空頭跌破 $${trig.toFixed(2)}（${volRatio.toFixed(1)}x Vol · 收於低區 ${(closePos * 100).toFixed(0)}% · 1.8 ATR 追蹤）`
+        : `等待 4H 強陰（收於下 35% 區間）跌破近 ${pb} 根低點 $${trig.toFixed(2)}`
     );
 
     const gates = [direction, phase, strength, timeframe, zone, pattern123];
@@ -415,41 +460,32 @@ export function evaluateStructureChecklist(c4h: Candle[], currentPrice: number):
 }
 
 // =========================================================================
-// Bidirectional 1D SURGE_SCALP (Volatility Squeeze + 25D Donchian Breakout + Chandelier Trail)
+// Bidirectional 1D SURGE_SCALP v2 (Volatility Squeeze + Keltner Channel 1.6 ATR + ADX <= 23)
 // =========================================================================
 
-const SURGE_DONCH_LEN = 25;
 const SURGE_TR_FAST = 14;
 const SURGE_TR_SLOW = 60;
 const SURGE_SQZ_RATIO = 1.0;
+const SURGE_EMA_PERIOD = 20;
+const SURGE_KC_MULT = 1.6;
+const SURGE_MAX_ADX = 23;
 const SURGE_STOP_ATR = 2.0;
 const SURGE_TRAIL_ATR = 2.5;
 const SURGE_ACT_R = 1.0;
 const SURGE_CAP_R = 8.0;
-const SURGE_MIN_BARS = Math.max(SURGE_TR_SLOW + 2, SURGE_DONCH_LEN + 2);
-
-/** Finite-window simple mean of True Range over the last `period` bars (zero warm-up drift). */
-function meanTrueRange(candles: Candle[], period: number): number {
-  const n = candles.length;
-  if (n < period + 1) return 0;
-  let sum = 0;
-  for (let i = n - period; i < n; i++) {
-    const c = candles[i];
-    const pc = candles[i - 1].close;
-    sum += Math.max(c.high - c.low, Math.abs(c.high - pc), Math.abs(c.low - pc));
-  }
-  return sum / period;
-}
+const SURGE_MIN_BARS = Math.max(SURGE_TR_SLOW + 2, SURGE_EMA_PERIOD + 5, 65);
 
 /**
- * Bidirectional 1D Volatility Squeeze + Donchian Channel Breakout Detector:
+ * Bidirectional 1D Volatility Squeeze + Keltner Channel Breakout Detector:
  * - Volatility Compression: prior bar's 14D mean TR < 60D mean TR (coiled energy)
- * - Channel Breakout: close > prior 25D high & close > open (LONG), or
- *                     close < prior 25D low & close < open (SHORT)
+ * - Anti-Exhaustion Regime: 1D ADX14 <= 23 (fresh breakout from compressed base)
+ * - Keltner Channel Breakout: close crosses outside EMA20 ± 1.60 * ATR14 with directional bar
  * - Risk & Exit: 2.0 ATR initial stop, 8R cap, 2.5 ATR Chandelier trail activated at 1.0R
  */
-export function detectSurge(c1d: Candle[], price: number): SurgeMetrics {
-  if (c1d.length < SURGE_MIN_BARS || !(price > 0)) {
+export function detectSurge(c1dRaw: Candle[], price: number): SurgeMetrics {
+  const c1d = c1dRaw.length > 120 ? c1dRaw.slice(-120) : c1dRaw;
+  const n = c1d.length;
+  if (n < SURGE_MIN_BARS || !(price > 0)) {
     return {
       isSurging: false,
       surgeScore: 0,
@@ -472,62 +508,72 @@ export function detectSurge(c1d: Candle[], price: number): SurgeMetrics {
   const squeezed = hasVolStats && trFast < trSlow * SURGE_SQZ_RATIO;
   const squeezeRatio = hasVolStats ? trFast / trSlow : 1;
 
-  const latest = c1d[c1d.length - 1];
-  let priorHigh = -Infinity;
-  let priorLow = Infinity;
+  const adx = calculateADX(c1d, 14);
+  const adxOk = adx <= SURGE_MAX_ADX;
+
+  const atrNow = calculateATR(c1d, 14);
+  const atrPrev = calculateATR(prior, 14);
+  const hasAtr = atrNow > 0 && atrPrev > 0;
+
+  const closes = c1d.map((c) => c.close);
+  const emaSeries = calculateEMASeries(closes, SURGE_EMA_PERIOD);
+  const cur = c1d[n - 1];
+  const prev = c1d[n - 2];
+
+  const upBand = emaSeries[n - 1] + SURGE_KC_MULT * atrNow;
+  const dnBand = emaSeries[n - 1] - SURGE_KC_MULT * atrNow;
+  const prevUpBand = emaSeries[n - 2] + SURGE_KC_MULT * atrPrev;
+  const prevDnBand = emaSeries[n - 2] - SURGE_KC_MULT * atrPrev;
+
+  const upsideBreak = hasAtr && cur.close > upBand && prev.close <= prevUpBand && cur.close > cur.open;
+  const downsideBreak = hasAtr && cur.close < dnBand && prev.close >= prevDnBand && cur.close < cur.open;
+
   let volSum = 0;
-  for (let k = c1d.length - 1 - SURGE_DONCH_LEN; k < c1d.length - 1; k++) {
-    if (c1d[k].high > priorHigh) priorHigh = c1d[k].high;
-    if (c1d[k].low < priorLow) priorLow = c1d[k].low;
-    volSum += c1d[k].volume;
-  }
-  const avgVol = volSum / SURGE_DONCH_LEN;
-  const volRatio = avgVol > 0 ? latest.volume / avgVol : 1;
-  const range = latest.high - latest.low;
-  const bodyRatio = range > 0 ? Math.abs(latest.close - latest.open) / range : 0;
+  for (let k = n - 21; k < n - 1; k++) volSum += c1d[k].volume;
+  const avgVol = volSum / 20;
+  const volRatio = avgVol > 0 ? cur.volume / avgVol : 1;
+  const range = cur.high - cur.low;
+  const bodyRatio = range > 0 ? Math.abs(cur.close - cur.open) / range : 0;
 
-  const atr = calculateATR(c1d, 14);
-  const stopDist = SURGE_STOP_ATR * atr;
-  const trailDist = SURGE_TRAIL_ATR * atr;
-
-  const upsideBreak = latest.close > priorHigh && latest.close > latest.open;
-  const downsideBreak = latest.close < priorLow && latest.close < latest.open;
-
-  const channelSpan = priorHigh - priorLow;
-  const channelPos = channelSpan > 0 ? (latest.close - priorLow) / channelSpan : 0.5;
+  const channelSpan = upBand - dnBand;
+  const channelPos = channelSpan > 0 ? (cur.close - dnBand) / channelSpan : 0.5;
   const breakoutPct = upsideBreak
-    ? priorHigh > 0
-      ? ((latest.close - priorHigh) / priorHigh) * 100
+    ? upBand > 0
+      ? ((cur.close - upBand) / upBand) * 100
       : 0
     : downsideBreak
-      ? priorLow > 0
-        ? ((latest.close - priorLow) / priorLow) * 100
+      ? dnBand > 0
+        ? ((cur.close - dnBand) / dnBand) * 100
         : 0
-      : channelPos >= 0.5 && priorHigh > 0
-        ? ((latest.close - priorHigh) / priorHigh) * 100
-        : priorLow > 0
-          ? ((latest.close - priorLow) / priorLow) * 100
+      : channelPos >= 0.5 && upBand > 0
+        ? ((cur.close - upBand) / upBand) * 100
+        : dnBand > 0
+          ? ((cur.close - dnBand) / dnBand) * 100
           : 0;
 
   const velocityPct = Number(((1 - squeezeRatio) * 100).toFixed(2));
 
-  // Score for UI radar meter (0–100): volatility compression + channel proximity / breakout
+  // Score for UI radar meter (0–100): compression + low-ADX fresh base + Keltner edge/breakout
   let score = 0;
   if (squeezed) {
-    score += Math.min(45, Math.round(30 + (1 - squeezeRatio) * 60));
+    score += Math.min(35, Math.round(22 + (1 - squeezeRatio) * 50));
   } else if (hasVolStats && squeezeRatio < 1.15) {
-    score += 15;
+    score += 10;
   }
+  if (adxOk) score += 15;
   if (upsideBreak || downsideBreak) {
-    score += 45;
+    score += 40;
   } else {
-    const edgeProximity = Math.max(channelPos, 1 - channelPos); // 0.5 mid -> 1.0 at band edge
-    score += Math.round(Math.max(0, edgeProximity - 0.5) * 60);
+    const edgeProximity = Math.max(channelPos, 1 - channelPos);
+    score += Math.round(Math.max(0, edgeProximity - 0.5) * 55);
   }
   if (bodyRatio >= 0.45) score += 10;
   const surgeScore = Math.max(0, Math.min(100, score));
 
-  if (squeezed && atr > 0 && upsideBreak) {
+  const stopDist = SURGE_STOP_ATR * atrNow;
+  const trailDist = SURGE_TRAIL_ATR * atrNow;
+
+  if (squeezed && adxOk && hasAtr && upsideBreak) {
     const stop = price - stopDist;
     const target = price + SURGE_CAP_R * stopDist;
     const valid =
@@ -545,12 +591,12 @@ export function detectSurge(c1d: Candle[], price: number): SurgeMetrics {
         target,
         trailDist,
         trailActivatePrice: price + SURGE_ACT_R * stopDist,
-        reason: `1D 波動壓縮（TR14/60=${squeezeRatio.toFixed(2)}）＋突破 25 日高點 $${priorHigh.toFixed(2)}`,
+        reason: `1D 壓縮爆發（TR14/60=${squeezeRatio.toFixed(2)}，ADX ${adx.toFixed(1)}）＋突破肯特納上軌 $${upBand.toFixed(2)}`,
       };
     }
   }
 
-  if (squeezed && atr > 0 && downsideBreak) {
+  if (squeezed && adxOk && hasAtr && downsideBreak) {
     const stop = price + stopDist;
     const target = Math.max(price * 0.25, price - SURGE_CAP_R * stopDist);
     const valid =
@@ -568,7 +614,7 @@ export function detectSurge(c1d: Candle[], price: number): SurgeMetrics {
         target,
         trailDist,
         trailActivatePrice: price - SURGE_ACT_R * stopDist,
-        reason: `1D 波動壓縮（TR14/60=${squeezeRatio.toFixed(2)}）＋跌破 25 日低點 $${priorLow.toFixed(2)}`,
+        reason: `1D 壓縮破底（TR14/60=${squeezeRatio.toFixed(2)}，ADX ${adx.toFixed(1)}）＋跌破肯特納下軌 $${dnBand.toFixed(2)}`,
       };
     }
   }
@@ -578,9 +624,11 @@ export function detectSurge(c1d: Candle[], price: number): SurgeMetrics {
 
   const reason = !squeezed
     ? `日線波動未壓縮（TR14/TR60=${squeezeRatio.toFixed(2)} ≥ 1.0），等待蓄勢`
-    : leaningSide === 'SHORT'
-      ? `日線波動蓄勢（${squeezeRatio.toFixed(2)}x），等待收陰跌破 25D 低點 $${priorLow.toFixed(2)}`
-      : `日線波動蓄勢（${squeezeRatio.toFixed(2)}x），等待收陽突破 25D 高點 $${priorHigh.toFixed(2)}`;
+    : !adxOk
+      ? `日線 ADX ${adx.toFixed(1)} > ${SURGE_MAX_ADX}（趨勢過熟，避免追高）`
+      : leaningSide === 'SHORT'
+        ? `日線低波蓄勢（ADX ${adx.toFixed(1)}），等待跌破肯特納下軌 $${dnBand.toFixed(2)}`
+        : `日線低波蓄勢（ADX ${adx.toFixed(1)}），等待突破肯特納上軌 $${upBand.toFixed(2)}`;
 
   return {
     side: leaningSide,
