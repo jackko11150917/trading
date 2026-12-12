@@ -8,6 +8,7 @@ export type PositionSide = 'LONG' | 'SHORT';
 export type TradeAction = 'BUY' | 'SELL' | 'SHORT' | 'COVER';
 export type StrategyTimeframe = '15m' | '1h' | '4h' | '1d';
 export type BacktestRange = '6m' | '1y' | '2y';
+export type BacktestMode = 'portfolio' | 'independent';
 
 export const AUTO_STRATEGIES: AutoStrategy[] = ['SCALP_1H', 'SMC', 'STRUCTURE_123', 'SURGE_SCALP', 'NEWS_CATALYST'];
 
@@ -164,6 +165,13 @@ export interface RiskConfig {
   maxPositionPct: number; // notional cap per trade, e.g. 0.25
   surgePositionPct: number; // legacy (unused, kept for compat)
   maxOpenPositions: number; // per strategy
+  maxStrategiesPerSymbol?: number; // cross-strategy cap on the same symbol (default 3)
+  maxCryptoPositionsPerStrategy?: number; // crypto concentration cap per strategy (default 4)
+  maxSameDirectionPerStrategy?: number; // directional concentration cap per strategy (default 6)
+  notificationsEnabled?: boolean;
+  notifyOnEntry?: boolean;
+  notifyOnExit?: boolean;
+  notifyDailySummary?: boolean;
   stopLossPct: number;
   surgeStopLossPct: number;
   takeProfitPct: number;
@@ -197,6 +205,8 @@ export interface Position {
   lowestPrice: number;
   bestPrice: number; // highestPrice for LONG, lowestPrice for SHORT
   stopLossPrice: number;
+  initialStopPrice?: number;
+  initialRiskUsd?: number;
   takeProfitPrice: number;
   partialAt: number | null;
   trailPct: number | null;
@@ -240,6 +250,8 @@ export interface TradeExecution {
   fee: number;
   realizedPnl?: number;
   realizedPnlPct?: number;
+  initialRiskUsd?: number;
+  rMultiple?: number;
   timestamp: string;
   thesis: string;
   brokerMode: BrokerMode;
@@ -296,6 +308,8 @@ export interface StrategyBacktestStats {
   curve: number[];
   bestSymbols: Array<{ symbol: string; pnl: number; trades: number }>;
   worstSymbols: Array<{ symbol: string; pnl: number; trades: number }>;
+  maxConcurrent?: number;
+  skippedSignals?: number;
 }
 
 export interface BacktestReport {
@@ -310,7 +324,16 @@ export interface BacktestReport {
   capitalPerStrategy: number;
   riskPerTradePct: number;
   results: Partial<Record<AutoStrategy, StrategyBacktestStats>>;
+  portfolioResults?: Partial<Record<AutoStrategy, StrategyBacktestStats>>;
   notes: string[];
+}
+
+export interface AlertStatus {
+  telegramConfigured: boolean;
+  discordConfigured: boolean;
+  lastSentAt: string | null;
+  lastError: string | null;
+  sentCount: number;
 }
 
 export interface AgentNodeState {
@@ -371,4 +394,8 @@ export interface DeskState {
   news: NewsItem[];
   logs: AgentLogEntry[];
   equityCurve: EquityPoint[];
+  alerts?: AlertStatus;
+  lastEntryBar?: Record<string, number>;
+  cooldownUntilMap?: Record<string, number>;
+  lastDailySummaryDate?: string;
 }

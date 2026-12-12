@@ -86,6 +86,21 @@ export function createApp(engine: TradingEngine) {
     res.json(state);
   });
 
+  app.post('/api/alerts/test', async (_req, res) => {
+    try {
+      await engine.syncFromStorage();
+      const result = await engine.sendTestAlert();
+      await engine.persistNow();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Test alert failed',
+        alerts: engine.getState().alerts,
+      });
+    }
+  });
+
   app.post('/api/trade/close', async (req, res) => {
     try {
       await engine.syncFromStorage();

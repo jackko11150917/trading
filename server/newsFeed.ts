@@ -1,9 +1,23 @@
 import crypto from 'node:crypto';
 import type { NewsItem } from '../shared/types.js';
-import { WATCHLIST } from './watchlist.js';
+import { WATCHLIST, WATCHLIST_BY_SYMBOL } from './watchlist.js';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const LLM_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const LLM_CACHE_MAX_ENTRIES = 500;
+const LLM_BATCH_SIZE = 25;
+
+interface EnrichedResult {
+  impactScore: number;
+  sentiment: NewsItem['sentiment'];
+  catalysts?: string[];
+  extraSymbols?: string[];
+  cachedAt: number;
+}
+
+const llmCache = new Map<string, EnrichedResult>();
 
 const RSS_FEEDS = [
   {
@@ -19,8 +33,12 @@ const RSS_FEEDS = [
     url: 'https://www.coindesk.com/arc/outboundfeeds/rss/',
   },
   {
-    name: 'Google News Markets',
-    url: 'https://news.google.com/rss/search?q=(NVDA+OR+AAPL+OR+TSLA+OR+MSFT+OR+Bitcoin+OR+Solana+OR+Ethereum+OR+Fed)+when:1d&hl=en-US&gl=US&ceid=US:en',
+    name: 'Google News AI & Tech',
+    url: 'https://news.google.com/rss/search?q=(NVDA+OR+AVGO+OR+AMD+OR+TSMC+OR+AAPL+OR+MSFT+OR+TSLA+OR+META+OR+PLTR+OR+LLY+OR+SMCI+OR+Micron+OR+ASML)+when:1d&hl=en-US&gl=US&ceid=US:en',
+  },
+  {
+    name: 'Google News Crypto & Macro',
+    url: 'https://news.google.com/rss/search?q=(Bitcoin+OR+Ethereum+OR+Solana+OR+XRP+OR+Coinbase+OR+MicroStrategy+OR+Fed+OR+CPI+OR+tariff+OR+gold+OR+semiconductor+OR+ETF)+when:1d&hl=en-US&gl=US&ceid=US:en',
   },
 ];
 
@@ -145,14 +163,20 @@ async function fetchRssFeed(feed: { name: string; url: string }): Promise<NewsIt
       const description = extractTag(block, 'description').slice(0, 220);
 
       const symbols = matchSymbols(`${title} ${description}`);
-      if (symbols.length === 0) continue;
+      const scored = scoreHeadline(title, description);
+      const hasIndirectMarketCue =
+        /\b(blackrock|jensen|blackwell|glp-1|weight.?loss|semiconductor|chipmaker|data center|ai chip|spot etf|fed|fomc|cpi|tariff|opec|crude|gold|bitcoin|ethereum|solana)\b/i.test(
+          `${title} ${description}`
+        );
+      if (symbols.length === 0 && !hasIndirectMarketCue && Math.abs(scored.impactScore) < 20) {
+        continue;
+      }
 
       const parsedDate = pubDate ? new Date(pubDate) : new Date();
       const publishedAt = Number.isNaN(parsedDate.getTime())
         ? new Date().toISOString()
         : parsedDate.toISOString();
 
-      const scored = scoreHeadline(title, description);
       const id = crypto.createHash('sha1').update(`${title}|${feed.name}`).digest('hex').slice(0, 12);
 
       items.push({
@@ -174,21 +198,58 @@ async function fetchRssFeed(feed: { name: string; url: string }): Promise<NewsIt
   }
 }
 
-async function maybeEnrichWithLLM(items: NewsItem[]): Promise<NewsItem[]> {
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  const openaiKey = process.env.OPENAI_API_KEY?.trim();
-  if ((!geminiKey && !openaiKey) || items.length === 0) return items;
+function normalizeWatchlistSymbols(raw?: string[]): string[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: string[] = [];
+  for (const s of raw) {
+    if (typeof s !== 'string') continue;
+    const upper = s.trim().toUpperCase();
+    if (!upper) continue;
+    if (WATCHLIST_BY_SYMBOL.has(upper)) {
+      valid.push(upper);
+    } else if (WATCHLIST_BY_SYMBOL.has(`${upper}-USD`)) {
+      valid.push(`${upper}-USD`);
+    }
+  }
+  return Array.from(new Set(valid));
+}
 
-  const top = items.slice(0, 10);
-  const prompt = `You are a quantitative financial news analyst. Score each headline for short-term tradable impact (-100 very bearish to +100 very bullish, 0 neutral). Return ONLY a JSON array of objects: [{"id":"...","impactScore":number,"sentiment":"bullish"|"bearish"|"neutral","catalysts":["short tag"]}].\n\nHeadlines:\n${JSON.stringify(
-    top.map((i) => ({ id: i.id, title: i.title, symbols: i.symbols }))
-  )}`;
+function pruneLlmCache(now: number) {
+  for (const [k, v] of llmCache) {
+    if (now - v.cachedAt > LLM_CACHE_TTL_MS) {
+      llmCache.delete(k);
+    }
+  }
+  if (llmCache.size > LLM_CACHE_MAX_ENTRIES) {
+    const excess = llmCache.size - LLM_CACHE_MAX_ENTRIES;
+    let removed = 0;
+    for (const k of llmCache.keys()) {
+      llmCache.delete(k);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
 
-  try {
-    let rawText = '';
-    if (geminiKey) {
+function applyEnrichment(item: NewsItem, enriched: EnrichedResult): NewsItem {
+  const mergedSymbols = Array.from(
+    new Set([...item.symbols, ...normalizeWatchlistSymbols(enriched.extraSymbols)])
+  );
+  return {
+    ...item,
+    symbols: mergedSymbols,
+    impactScore: Math.max(-100, Math.min(100, Math.round(enriched.impactScore))),
+    sentiment: enriched.sentiment,
+    catalysts: enriched.catalysts?.length ? enriched.catalysts.slice(0, 3) : item.catalysts,
+  };
+}
+
+async function callGemini(geminiKey: string, prompt: string): Promise<string> {
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  for (const model of models) {
+    try {
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -196,61 +257,113 @@ async function maybeEnrichWithLLM(items: NewsItem[]): Promise<NewsItem[]> {
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
           }),
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(12000),
         }
       );
-      if (res.ok) {
-        const data = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-      }
-    } else if (openaiKey) {
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${openaiKey}`,
-        },
-        body: JSON.stringify({
-          model: 'gpt-4o-mini',
-          temperature: 0.1,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        rawText = data.choices?.[0]?.message?.content ?? '';
-      }
-    }
-
-    if (!rawText) return items;
-    const jsonMatch = rawText.match(/\[[\s\S]*\]/);
-    if (!jsonMatch) return items;
-    const parsed = JSON.parse(jsonMatch[0]) as Array<{
-      id: string;
-      impactScore: number;
-      sentiment: 'bullish' | 'bearish' | 'neutral';
-      catalysts?: string[];
-    }>;
-
-    const byId = new Map(parsed.map((p) => [p.id, p]));
-    return items.map((item) => {
-      const enriched = byId.get(item.id);
-      if (!enriched) return item;
-      return {
-        ...item,
-        impactScore: Math.max(-100, Math.min(100, Math.round(enriched.impactScore))),
-        sentiment: enriched.sentiment,
-        catalysts: enriched.catalysts?.length ? enriched.catalysts.slice(0, 3) : item.catalysts,
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
-    });
-  } catch {
-    return items;
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      if (text) return text;
+    } catch {
+      // Fall through to fallback model
+    }
   }
+  return '';
+}
+
+async function maybeEnrichWithLLM(items: NewsItem[]): Promise<NewsItem[]> {
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  const openaiKey = process.env.OPENAI_API_KEY?.trim();
+  if ((!geminiKey && !openaiKey) || items.length === 0) return items;
+
+  const now = Date.now();
+  pruneLlmCache(now);
+
+  const top = items.slice(0, LLM_BATCH_SIZE);
+  const uncached: NewsItem[] = [];
+  for (const item of top) {
+    const cached = llmCache.get(item.id);
+    if (!cached || now - cached.cachedAt > LLM_CACHE_TTL_MS) {
+      uncached.push(item);
+    }
+  }
+
+  if (uncached.length > 0) {
+    const validTickers = WATCHLIST.map((w) => w.symbol).join(',');
+    const prompt = `You are a quantitative financial news analyst. Score each headline for short-term tradable impact (-100 very bearish to +100 very bullish, 0 neutral). Also identify any indirect ticker references in "extraSymbols" ONLY from this valid watchlist: [${validTickers}] (e.g., "Jensen Huang Blackwell demand" -> ["NVDA"], "BlackRock spot Bitcoin ETF" -> ["BTC-USD"], "Eli Lilly GLP-1" -> ["LLY"]). Return ONLY a JSON array of objects: [{"id":"...","impactScore":number,"sentiment":"bullish"|"bearish"|"neutral","catalysts":["short tag"],"extraSymbols":["TICKER"]}].\n\nHeadlines:\n${JSON.stringify(
+      uncached.map((i) => ({ id: i.id, title: i.title, symbols: i.symbols }))
+    )}`;
+
+    try {
+      let rawText = '';
+      if (geminiKey) {
+        rawText = await callGemini(geminiKey, prompt);
+      } else if (openaiKey) {
+        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openaiKey}`,
+          },
+          body: JSON.stringify({
+            model: 'gpt-4o-mini',
+            temperature: 0.1,
+            messages: [{ role: 'user', content: prompt }],
+          }),
+          signal: AbortSignal.timeout(12000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          rawText = data.choices?.[0]?.message?.content ?? '';
+        }
+      }
+
+      if (rawText) {
+        const jsonMatch = rawText.match(/\[[\s\S]*\]/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]) as Array<{
+            id: string;
+            impactScore: number;
+            sentiment: 'bullish' | 'bearish' | 'neutral';
+            catalysts?: string[];
+            extraSymbols?: string[];
+          }>;
+          const stamp = Date.now();
+          for (const p of parsed) {
+            if (!p || typeof p.id !== 'string') continue;
+            const sentiment: NewsItem['sentiment'] =
+              p.sentiment === 'bullish' || p.sentiment === 'bearish' || p.sentiment === 'neutral'
+                ? p.sentiment
+                : p.impactScore >= 15
+                  ? 'bullish'
+                  : p.impactScore <= -15
+                    ? 'bearish'
+                    : 'neutral';
+            llmCache.set(p.id, {
+              impactScore: Number.isFinite(p.impactScore) ? p.impactScore : 0,
+              sentiment,
+              catalysts: Array.isArray(p.catalysts) ? p.catalysts.slice(0, 3) : undefined,
+              extraSymbols: normalizeWatchlistSymbols(p.extraSymbols),
+              cachedAt: stamp,
+            });
+          }
+          pruneLlmCache(stamp);
+        }
+      }
+    } catch {
+      // Keep keyword-based scores on transient LLM failure
+    }
+  }
+
+  return items.map((item) => {
+    const enriched = llmCache.get(item.id);
+    if (!enriched || now - enriched.cachedAt > LLM_CACHE_TTL_MS) return item;
+    return applyEnrichment(item, enriched);
+  });
 }
 
 export async function fetchLiveNews(): Promise<NewsItem[]> {
@@ -272,7 +385,8 @@ export async function fetchLiveNews(): Promise<NewsItem[]> {
       if (absDiff !== 0) return absDiff;
       return new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime();
     })
-    .slice(0, 40);
+    .slice(0, 45);
 
-  return maybeEnrichWithLLM(sorted);
+  const enriched = await maybeEnrichWithLLM(sorted);
+  return enriched.filter((item) => item.symbols.length > 0).slice(0, 40);
 }

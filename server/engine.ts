@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   AgentLogEntry,
   AgentRole,
+  AlertStatus,
   AutoStrategy,
   BacktestRange,
   DeskState,
@@ -15,6 +16,16 @@ import type {
   TradeExecution,
 } from '../shared/types.js';
 import { AUTO_STRATEGIES, STRATEGY_LABELS } from '../shared/types.js';
+import {
+  formatCircuitBreakerAlert,
+  formatDailySummaryAlert,
+  formatEntryAlert,
+  formatExitAlert,
+  formatTestAlert,
+  getAlertCapabilities,
+  sendAlert,
+  type AlertLevel,
+} from './alerts.js';
 import { runBacktest } from './backtest.js';
 import { createBroker } from './broker.js';
 import { fetchAllMarkets, getCachedCandles } from './marketFeed.js';
@@ -32,6 +43,8 @@ import { WATCHLIST } from './watchlist.js';
 
 const SCHEMA_VERSION = 5;
 const BACKTEST_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const RETENTION_7D_SEC = 7 * 24 * 60 * 60;
+const RETENTION_7D_MS = RETENTION_7D_SEC * 1000;
 
 export function isStrategyQualified(r: StrategyBacktestStats): boolean {
   if (r.trades < 15) return false;
@@ -62,6 +75,13 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   maxPositionPct: 0.25,
   surgePositionPct: 0.1,
   maxOpenPositions: 8,
+  maxStrategiesPerSymbol: 3,
+  maxCryptoPositionsPerStrategy: 4,
+  maxSameDirectionPerStrategy: 6,
+  notificationsEnabled: true,
+  notifyOnEntry: true,
+  notifyOnExit: true,
+  notifyDailySummary: true,
   stopLossPct: 0.04,
   surgeStopLossPct: 0.022,
   takeProfitPct: 0.08,
@@ -83,6 +103,61 @@ function nowIso(): string {
 
 function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+function hktDateKey(date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Hong_Kong',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const y = parts.find((p) => p.type === 'year')?.value ?? '1970';
+  const m = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const d = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${y}-${m}-${d}`;
+}
+
+function clampInt(value: unknown, min: number, max: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function pruneLastEntryBar(map?: Record<string, number>): Record<string, number> {
+  if (!map || typeof map !== 'object') return {};
+  const cutoffSec = Math.floor(Date.now() / 1000) - RETENTION_7D_SEC;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= cutoffSec) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function pruneCooldownMap(map?: Record<string, number>): Record<string, number> {
+  if (!map || typeof map !== 'object') return {};
+  const nowMs = Date.now();
+  const minMs = nowMs - RETENTION_7D_MS;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(map)) {
+    // Keep only active cooldowns (and drop anything expired or older than 7 days)
+    if (typeof v === 'number' && Number.isFinite(v) && v > nowMs && v >= minMs) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function createInitialAlertStatus(prev?: Partial<AlertStatus>): AlertStatus {
+  const caps = getAlertCapabilities();
+  return {
+    telegramConfigured: caps.telegramConfigured,
+    discordConfigured: caps.discordConfigured,
+    lastSentAt: prev?.lastSentAt ?? null,
+    lastError: prev?.lastError ?? null,
+    sentCount: typeof prev?.sentCount === 'number' ? prev.sentCount : 0,
+  };
 }
 
 function strategyEnabled(cfg: RiskConfig, s: AutoStrategy): boolean {
@@ -193,6 +268,10 @@ function createInitialState(cfg: RiskConfig = DEFAULT_RISK_CONFIG): DeskState {
       },
     ],
     equityCurve: [{ time: ts, equity: total, cash: total, realizedPnl: 0 }],
+    alerts: createInitialAlertStatus(),
+    lastEntryBar: {},
+    cooldownUntilMap: {},
+    lastDailySummaryDate: hktDateKey(),
   };
 }
 
@@ -205,12 +284,12 @@ export class TradingEngine {
   private backtestRunning = false;
   private backtestRunningSince = 0;
   private lastNewsFetchAt = 0;
-  private cooldowns = new Map<string, number>();
   private listeners = new Set<(state: DeskState) => void>();
 
   constructor() {
     this.state = this.loadState();
     this.refreshLlmFlags();
+    this.refreshAlertFlags();
   }
 
   private refreshLlmFlags() {
@@ -223,9 +302,25 @@ export class TradingEngine {
     this.state.llmProvider = llmProvider;
   }
 
+  private refreshAlertFlags() {
+    this.state.alerts = createInitialAlertStatus(this.state.alerts);
+  }
+
   private hydrate(parsed: DeskState | null): DeskState {
     if (parsed?.schemaVersion === SCHEMA_VERSION && parsed.books) {
-      parsed.riskConfig = { ...DEFAULT_RISK_CONFIG, ...parsed.riskConfig };
+      const mergedRisk: RiskConfig = { ...DEFAULT_RISK_CONFIG };
+      for (const [k, v] of Object.entries(parsed.riskConfig ?? {})) {
+        if (v !== undefined) {
+          (mergedRisk as unknown as Record<string, unknown>)[k] = v;
+        }
+      }
+      parsed.riskConfig = mergedRisk;
+      parsed.alerts = createInitialAlertStatus(parsed.alerts);
+      parsed.lastEntryBar = pruneLastEntryBar(parsed.lastEntryBar);
+      parsed.cooldownUntilMap = pruneCooldownMap(parsed.cooldownUntilMap);
+      if (!parsed.lastDailySummaryDate) {
+        parsed.lastDailySummaryDate = hktDateKey();
+      }
       if (parsed.backtest?.status === 'running') parsed.backtest = null;
       return parsed;
     }
@@ -251,6 +346,7 @@ export class TradingEngine {
     if (parsed?.schemaVersion === SCHEMA_VERSION && parsed.books) {
       this.state = this.hydrate(parsed);
       this.refreshLlmFlags();
+      this.refreshAlertFlags();
     }
   }
 
@@ -339,7 +435,17 @@ export class TradingEngine {
   }
 
   updateRiskConfig(patch: Partial<RiskConfig>): DeskState {
-    this.state.riskConfig = { ...this.state.riskConfig, ...patch };
+    const sanitized: Partial<RiskConfig> = { ...patch };
+    const maxOpen = clampInt(patch.maxOpenPositions, 1, 20);
+    if (maxOpen !== undefined) sanitized.maxOpenPositions = maxOpen;
+    const maxStratPerSym = clampInt(patch.maxStrategiesPerSymbol, 1, 5);
+    if (maxStratPerSym !== undefined) sanitized.maxStrategiesPerSymbol = maxStratPerSym;
+    const maxCrypto = clampInt(patch.maxCryptoPositionsPerStrategy, 1, 20);
+    if (maxCrypto !== undefined) sanitized.maxCryptoPositionsPerStrategy = maxCrypto;
+    const maxSameDir = clampInt(patch.maxSameDirectionPerStrategy, 2, 20);
+    if (maxSameDir !== undefined) sanitized.maxSameDirectionPerStrategy = maxSameDir;
+
+    this.state.riskConfig = { ...this.state.riskConfig, ...sanitized };
     for (const s of AUTO_STRATEGIES) {
       this.state.books[s].enabled = strategyEnabled(this.state.riskConfig, s);
     }
@@ -350,6 +456,57 @@ export class TradingEngine {
     return this.state;
   }
 
+  private async dispatchAlert(
+    title: string,
+    body: string,
+    level: AlertLevel,
+    force = false
+  ): Promise<{ ok: boolean; sentTo: string[]; error?: string }> {
+    this.refreshAlertFlags();
+    const alerts = this.state.alerts!;
+    if (!alerts.telegramConfigured && !alerts.discordConfigured) {
+      return { ok: false, sentTo: [], error: '未設定 Telegram 或 Discord 通知渠道' };
+    }
+    if (!force && this.state.riskConfig.notificationsEnabled === false) {
+      return { ok: false, sentTo: [], error: '通知已關閉' };
+    }
+    try {
+      const res = await sendAlert(title, body, level);
+      if (res.ok) {
+        alerts.lastSentAt = nowIso();
+        alerts.sentCount += 1;
+        alerts.lastError = res.error ?? null;
+      } else {
+        alerts.lastError = res.error ?? '通知發送失敗';
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '通知發送異常';
+      alerts.lastError = msg;
+      return { ok: false, sentTo: [], error: msg };
+    }
+  }
+
+  async sendTestAlert(): Promise<{ ok: boolean; message: string; alerts: AlertStatus }> {
+    this.refreshAlertFlags();
+    const alerts = this.state.alerts!;
+    if (!alerts.telegramConfigured && !alerts.discordConfigured) {
+      return {
+        ok: false,
+        message: '尚未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 或 DISCORD_WEBHOOK_URL 環境變數',
+        alerts,
+      };
+    }
+    const payload = formatTestAlert(this.state);
+    const res = await this.dispatchAlert(payload.title, payload.body, payload.level, true);
+    const message = res.ok
+      ? `測試通知已發送至 ${res.sentTo.join('、')}${res.error ? `（部分異常：${res.error}）` : ''}`
+      : `測試通知發送失敗：${res.error ?? '未知錯誤'}`;
+    this.addLog('executor', res.ok ? 'info' : 'warn', message);
+    this.emit();
+    return { ok: res.ok, message, alerts: this.state.alerts! };
+  }
+
   resetAccount(capitalPerStrategy?: number): DeskState {
     const cap = capitalPerStrategy && capitalPerStrategy >= 100 ? capitalPerStrategy : this.state.riskConfig.capitalPerStrategy;
     const keep = {
@@ -357,10 +514,13 @@ export class TradingEngine {
       markets: this.state.markets,
       news: this.state.news,
       backtest: this.state.backtest,
+      alerts: createInitialAlertStatus(this.state.alerts),
+      lastDailySummaryDate: this.state.lastDailySummaryDate ?? hktDateKey(),
     };
     this.state = createInitialState({ ...this.state.riskConfig, capitalPerStrategy: cap });
     Object.assign(this.state, keep);
-    this.cooldowns.clear();
+    this.state.lastEntryBar = {};
+    this.state.cooldownUntilMap = {};
     this.updateAutoPause();
     this.addLog('executor', 'info', `Paper accounts reset: ${AUTO_STRATEGIES.length} × $${cap.toLocaleString()}.`);
     this.emit();
@@ -525,7 +685,7 @@ export class TradingEngine {
       this.state.equityCurve = [
         ...this.state.equityCurve,
         { time: ts, equity: this.state.equity, cash: this.state.cash, realizedPnl: this.state.realizedPnl },
-      ].slice(-480);
+      ].slice(-720);
     }
   }
 
@@ -562,6 +722,9 @@ export class TradingEngine {
     if (totalCost > book.cash) return false;
     book.cash = Number((book.cash - totalCost).toFixed(2));
 
+    const initialStopPrice = Number(signal.stop.toFixed(6));
+    const initialRiskUsd = Number((Math.abs(fill.fillPrice - signal.stop) * fill.quantity).toFixed(2));
+
     const position: Position = {
       id: crypto.randomUUID().slice(0, 8),
       symbol: market.symbol,
@@ -579,7 +742,9 @@ export class TradingEngine {
       highestPrice: fill.fillPrice,
       lowestPrice: fill.fillPrice,
       bestPrice: fill.fillPrice,
-      stopLossPrice: Number(signal.stop.toFixed(6)),
+      stopLossPrice: initialStopPrice,
+      initialStopPrice,
+      initialRiskUsd,
       takeProfitPrice: Number(signal.target.toFixed(6)),
       partialAt: signal.partialAt !== null ? Number(signal.partialAt.toFixed(6)) : null,
       trailPct: signal.trailPct,
@@ -610,6 +775,7 @@ export class TradingEngine {
       price: fill.fillPrice,
       notional: fill.notional,
       fee: fill.fee,
+      initialRiskUsd: initialRiskUsd > 0 ? initialRiskUsd : undefined,
       thesis: signal.thesis,
       brokerMode: fill.brokerMode,
     });
@@ -624,6 +790,10 @@ export class TradingEngine {
       `[${book.label}] ${action} ${market.symbol} $${fill.notional.toFixed(0)} @ $${fill.fillPrice} | SL $${position.stopLossPrice}${trailNote} — ${signal.thesis}`,
       market.symbol
     );
+    if (cfg.notificationsEnabled !== false && cfg.notifyOnEntry !== false) {
+      const alert = formatEntryAlert(position, book.label);
+      await this.dispatchAlert(alert.title, alert.body, alert.level);
+    }
     return true;
   }
 
@@ -668,6 +838,18 @@ export class TradingEngine {
     pos.entryNotional = full ? 0 : Number((pos.entryNotional - entryNotionalSlice).toFixed(2));
     pos.quantity = full ? 0 : Number((pos.quantity - qty).toFixed(decimals));
 
+    const closedNow = full || pos.quantity <= 0;
+    const rawInitialRisk =
+      pos.initialRiskUsd != null && pos.initialRiskUsd > 0
+        ? pos.initialRiskUsd
+        : pos.initialStopPrice != null
+          ? Math.abs(pos.entryPrice - pos.initialStopPrice) * pos.initialQuantity
+          : 0;
+    const initialRiskUsd = rawInitialRisk > 0 ? Number(rawInitialRisk.toFixed(2)) : undefined;
+    const realizedForR = closedNow ? pos.realizedSoFar : pnl;
+    const rMultiple =
+      initialRiskUsd && initialRiskUsd > 0 ? Number((realizedForR / initialRiskUsd).toFixed(2)) : undefined;
+
     this.recordTrade({
       symbol: pos.symbol,
       assetClass: pos.assetClass,
@@ -681,12 +863,13 @@ export class TradingEngine {
       fee: fill.fee,
       realizedPnl: pnl,
       realizedPnlPct: pnlPct,
+      initialRiskUsd,
+      rMultiple,
       thesis,
       brokerMode: fill.brokerMode,
     });
 
     const label = book?.label ?? 'MANUAL';
-    const closedNow = full || pos.quantity <= 0;
     if (closedNow) {
       const roundTrip = pos.realizedSoFar;
       if (book) {
@@ -700,13 +883,29 @@ export class TradingEngine {
         }
       }
       this.state.positions = this.state.positions.filter((p) => p.id !== pos.id);
-      this.cooldowns.set(`${pos.strategy}:${pos.symbol}`, Date.now() + this.state.riskConfig.cooldownMinutes * 60_000);
+      if (!this.state.cooldownUntilMap) this.state.cooldownUntilMap = {};
+      this.state.cooldownUntilMap[`${pos.strategy}:${pos.symbol}`] =
+        Date.now() + this.state.riskConfig.cooldownMinutes * 60_000;
+      const rNote = rMultiple != null ? ` (${rMultiple >= 0 ? '+' : ''}${rMultiple.toFixed(2)}R)` : '';
       this.addLog(
         'executor',
         'trade',
-        `[${label}] ${action} 平倉 ${pos.symbol} (${pos.side}) [${reason}] @ $${fill.fillPrice} | 呢單總盈虧 ${roundTrip >= 0 ? '+' : ''}$${roundTrip.toFixed(2)}`,
+        `[${label}] ${action} 平倉 ${pos.symbol} (${pos.side}) [${reason}] @ $${fill.fillPrice} | 呢單總盈虧 ${roundTrip >= 0 ? '+' : ''}$${roundTrip.toFixed(2)}${rNote}`,
         pos.symbol
       );
+      if (this.state.riskConfig.notificationsEnabled !== false && this.state.riskConfig.notifyOnExit !== false) {
+        const alert = formatExitAlert({
+          pos,
+          strategyLabel: label,
+          exitPrice: fill.fillPrice,
+          reason,
+          pnl: roundTrip,
+          pnlPct,
+          rMultiple,
+          isPartial: false,
+        });
+        await this.dispatchAlert(alert.title, alert.body, alert.level);
+      }
     } else {
       this.addLog(
         'executor',
@@ -714,6 +913,19 @@ export class TradingEngine {
         `[${label}] ${action} 套現 ${Math.round(fraction * 100)}% ${pos.symbol} (${pos.side}) @ $${fill.fillPrice} | ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}，止損移至保本 $${pos.stopLossPrice.toFixed(4)}`,
         pos.symbol
       );
+      if (this.state.riskConfig.notificationsEnabled !== false && this.state.riskConfig.notifyOnExit !== false) {
+        const alert = formatExitAlert({
+          pos,
+          strategyLabel: label,
+          exitPrice: fill.fillPrice,
+          reason,
+          pnl,
+          pnlPct,
+          rMultiple,
+          isPartial: true,
+        });
+        await this.dispatchAlert(alert.title, alert.body, alert.level);
+      }
     }
     this.setAgent(
       'executor',
@@ -725,7 +937,7 @@ export class TradingEngine {
   }
 
   private recordTrade(t: Omit<TradeExecution, 'id' | 'timestamp'>) {
-    this.state.trades = [{ ...t, id: crypto.randomUUID().slice(0, 8), timestamp: nowIso() }, ...this.state.trades].slice(0, 300);
+    this.state.trades = [{ ...t, id: crypto.randomUUID().slice(0, 8), timestamp: nowIso() }, ...this.state.trades].slice(0, 500);
   }
 
   async manualClose(positionId: string): Promise<DeskState> {
@@ -783,7 +995,26 @@ export class TradingEngine {
 
     try {
       this.refreshLlmFlags();
+      this.refreshAlertFlags();
       const cfg = this.state.riskConfig;
+      const prevCycleSec = this.state.lastCycleAt
+        ? Math.floor(new Date(this.state.lastCycleAt).getTime() / 1000)
+        : 0;
+      this.state.lastEntryBar = pruneLastEntryBar(this.state.lastEntryBar);
+      this.state.cooldownUntilMap = pruneCooldownMap(this.state.cooldownUntilMap);
+
+      // Daily summary dispatch on HKT day rollover
+      const todayHkt = hktDateKey();
+      if (this.state.lastDailySummaryDate && this.state.lastDailySummaryDate !== todayHkt) {
+        const prevDateLabel = this.state.lastDailySummaryDate;
+        this.state.lastDailySummaryDate = todayHkt;
+        if (cfg.notificationsEnabled !== false && cfg.notifyDailySummary !== false) {
+          const summary = formatDailySummaryAlert(this.state, prevDateLabel);
+          await this.dispatchAlert(summary.title, summary.body, summary.level);
+        }
+      } else if (!this.state.lastDailySummaryDate) {
+        this.state.lastDailySummaryDate = todayHkt;
+      }
 
       // Daily reset for the circuit breaker
       if (this.state.dailyKey !== todayKey()) {
@@ -841,11 +1072,31 @@ export class TradingEngine {
       const marketMap = new Map(markets.map((m) => [m.symbol, m]));
       this.recompute(marketMap);
 
-      // 3. Exits (shared exit manager — identical rules to the backtester)
+      // 3. Exits (shared exit manager — identical rules to the backtester + intrabar 1H high/low detection)
       for (const pos of [...this.state.positions]) {
         const m = marketMap.get(pos.symbol);
         if (!m || !m.marketOpen) continue; // don't fill stocks on stale after-hours prices
-        const tick = { open: m.price, high: m.price, low: m.price, close: m.price };
+        const cached1h = getCachedCandles(pos.symbol)?.c1h ?? [];
+        const openedSec = Math.floor(new Date(pos.openedAt).getTime() / 1000);
+        // Only include recent 1H bars strictly opened AFTER openedAt (never trigger on pre-entry spike)
+        const postEntryBars = Number.isFinite(openedSec)
+          ? cached1h
+              .slice(-2)
+              .filter(
+                (bar) =>
+                  bar.time >= openedSec &&
+                  (prevCycleSec === 0 || bar.time + 3600 >= prevCycleSec)
+              )
+          : [];
+        const tick =
+          postEntryBars.length > 0
+            ? {
+                open: m.price,
+                high: Math.max(m.price, ...postEntryBars.map((b) => b.high)),
+                low: Math.min(m.price, ...postEntryBars.map((b) => b.low)),
+                close: m.price,
+              }
+            : { open: m.price, high: m.price, low: m.price, close: m.price };
         const events = stepExit(pos, tick);
         let closed = false;
         for (const ev of events) {
@@ -874,11 +1125,16 @@ export class TradingEngine {
       // 4. Circuit breaker
       const dailyLimitPct = cfg.dailyLossLimitPct * 100;
       if (this.state.dailyPnlPct <= -dailyLimitPct) {
-        if (!this.state.circuitBreakerTripped) {
+        const newlyTripped = !this.state.circuitBreakerTripped;
+        if (newlyTripped) {
           this.addLog('risk', 'warn', `每日虧損熔斷：${this.state.dailyPnlPct}%（上限 -${dailyLimitPct.toFixed(1)}%）`);
         }
         this.state.circuitBreakerTripped = true;
         this.state.circuitBreakerReason = `今日 ${this.state.dailyPnlPct}% 觸及 -${dailyLimitPct.toFixed(1)}% 上限`;
+        if (newlyTripped && cfg.notificationsEnabled !== false) {
+          const alert = formatCircuitBreakerAlert(this.state.dailyPnlPct, dailyLimitPct, this.state.equity);
+          await this.dispatchAlert(alert.title, alert.body, alert.level);
+        }
       } else {
         this.state.circuitBreakerTripped = false;
         this.state.circuitBreakerReason = undefined;
@@ -904,8 +1160,14 @@ export class TradingEngine {
         SURGE_SCALP: 0,
         NEWS_CATALYST: 0,
       };
-      const plans: Array<{ market: MarketSnapshot; signal: EntrySignal }> = [];
+      const plans: Array<{
+        market: MarketSnapshot;
+        signal: EntrySignal;
+        signalBarTime: number;
+        priorityScore: number;
+      }> = [];
 
+      const nowMs = Date.now();
       for (const m of markets) {
         m.activeSignals = [];
         // Strict closed-bar evaluation (exact parity with backtest — no mid-candle fakeouts!)
@@ -916,7 +1178,9 @@ export class TradingEngine {
         for (const s of AUTO_STRATEGIES) {
           const tf = STRATEGY_TIMEFRAME[s];
           const primaryClosed = tf === '1d' ? ctx.c1d : tf === '4h' ? ctx.c4h : ctx.c1h;
-          const closedClose = primaryClosed[primaryClosed.length - 1]?.close;
+          const lastClosed = primaryClosed[primaryClosed.length - 1];
+          const closedClose = lastClosed?.close;
+          const signalBarTime = lastClosed?.time ?? 0;
           const evalCtx = closedClose ? { ...ctx, price: closedClose } : ctx;
           const sig = evaluateStrategy(s, evalCtx);
           if (!sig) continue;
@@ -931,8 +1195,10 @@ export class TradingEngine {
           if (sig.side === 'LONG' && m.newsScore <= -25) continue;
           if (sig.side === 'SHORT' && m.newsScore >= 25) continue;
           if (this.state.positions.some((p) => p.strategy === s && p.symbol === m.symbol)) continue;
-          if (Date.now() < (this.cooldowns.get(`${s}:${m.symbol}`) ?? 0)) continue;
-          plans.push({ market: m, signal: sig });
+          const key = `${s}:${m.symbol}`;
+          if (signalBarTime > 0 && this.state.lastEntryBar?.[key] === signalBarTime) continue;
+          if (nowMs < (this.state.cooldownUntilMap?.[key] ?? 0)) continue;
+          plans.push({ market: m, signal: sig, signalBarTime, priorityScore: 0 });
         }
 
         if (longSigCount > 0 && longSigCount >= shortSigCount) m.signal = 'STRONG_BUY';
@@ -942,6 +1208,20 @@ export class TradingEngine {
         else if (m.compositeScore <= -24) m.signal = 'SELL';
         else m.signal = 'NEUTRAL';
       }
+
+      // Compute signal quality priorityScore using volumeRatio, aligned newsScore, momentum, and multi-strategy confluence
+      for (const plan of plans) {
+        const m = plan.market;
+        const volComponent = Math.min(3, Math.max(0, Number.isFinite(m.volumeRatio) ? m.volumeRatio : 1)) * 12;
+        const alignedNews = plan.signal.side === 'LONG' ? m.newsScore : -m.newsScore;
+        const newsComponent = alignedNews * 0.35;
+        const momentumComponent = Math.abs(m.momentumScore) * 0.3;
+        const confluenceComponent = m.activeSignals.length * 15;
+        plan.priorityScore = Number(
+          (volComponent + newsComponent + momentumComponent + confluenceComponent).toFixed(2)
+        );
+      }
+      plans.sort((a, b) => b.priorityScore - a.priorityScore);
 
       markets.sort((a, b) => b.activeSignals.length * 40 + b.compositeScore - (a.activeSignals.length * 40 + a.compositeScore));
       this.state.markets = markets;
@@ -954,12 +1234,66 @@ export class TradingEngine {
       );
 
       if (this.state.running && !this.state.circuitBreakerTripped) {
+        const maxStratPerSym = cfg.maxStrategiesPerSymbol ?? 3;
+        const maxCryptoPerStrat = cfg.maxCryptoPositionsPerStrategy ?? 4;
+        const maxSameDirPerStrat = cfg.maxSameDirectionPerStrategy ?? 6;
+        let skippedSameSymbol = 0;
+        let skippedCryptoCap = 0;
+        let skippedDirCap = 0;
+
         for (const plan of plans) {
-          const book = this.state.books[plan.signal.strategy];
-          const open = this.state.positions.filter((p) => p.strategy === plan.signal.strategy).length;
-          if (open >= cfg.maxOpenPositions) continue;
-          this.addLog('brain', 'signal', `[${book.label}] 批准 ${plan.market.symbol} — ${plan.signal.thesis}`, plan.market.symbol);
-          await this.openPosition(plan.market, plan.signal, newsBySymbol.get(plan.market.symbol)?.top?.title);
+          const strat = plan.signal.strategy;
+          const book = this.state.books[strat];
+          const stratPositions = this.state.positions.filter((p) => p.strategy === strat);
+          if (stratPositions.length >= cfg.maxOpenPositions) continue;
+
+          // Cross-strategy same-symbol cap
+          const sameSymbolCount = this.state.positions.filter((p) => p.symbol === plan.market.symbol).length;
+          if (sameSymbolCount >= maxStratPerSym) {
+            skippedSameSymbol += 1;
+            continue;
+          }
+
+          // Crypto concentration cap per strategy
+          if (plan.market.assetClass === 'crypto') {
+            const cryptoCount = stratPositions.filter((p) => p.assetClass === 'crypto').length;
+            if (cryptoCount >= maxCryptoPerStrat) {
+              skippedCryptoCap += 1;
+              continue;
+            }
+          }
+
+          // Directional concentration cap per strategy
+          const sameDirCount = stratPositions.filter((p) => p.side === plan.signal.side).length;
+          if (sameDirCount >= maxSameDirPerStrat) {
+            skippedDirCap += 1;
+            continue;
+          }
+
+          this.addLog(
+            'brain',
+            'signal',
+            `[${book.label}] 批准 ${plan.market.symbol}（品質分 ${plan.priorityScore.toFixed(0)}）— ${plan.signal.thesis}`,
+            plan.market.symbol
+          );
+          const opened = await this.openPosition(
+            plan.market,
+            plan.signal,
+            newsBySymbol.get(plan.market.symbol)?.top?.title
+          );
+          if (opened && plan.signalBarTime > 0) {
+            if (!this.state.lastEntryBar) this.state.lastEntryBar = {};
+            this.state.lastEntryBar[`${strat}:${plan.market.symbol}`] = plan.signalBarTime;
+          }
+        }
+
+        const totalGuarded = skippedSameSymbol + skippedCryptoCap + skippedDirCap;
+        if (totalGuarded > 0) {
+          const parts: string[] = [];
+          if (skippedSameSymbol > 0) parts.push(`同標的上限 ${skippedSameSymbol}`);
+          if (skippedCryptoCap > 0) parts.push(`Crypto 集中度 ${skippedCryptoCap}`);
+          if (skippedDirCap > 0) parts.push(`單邊方向集中度 ${skippedDirCap}`);
+          this.addLog('risk', 'info', `風控集中度過濾略過 ${totalGuarded} 個訊號（${parts.join('、')}）`);
         }
       }
 

@@ -1,5 +1,6 @@
-import { FlaskConical, RefreshCw, Trophy } from 'lucide-react';
-import type { AutoStrategy, BacktestRange, DeskState } from '../../shared/types';
+import { useState } from 'react';
+import { FlaskConical, Layers, RefreshCw, Trophy } from 'lucide-react';
+import type { AutoStrategy, BacktestMode, BacktestRange, DeskState } from '../../shared/types';
 import { AUTO_STRATEGIES, STRATEGY_LABELS } from '../../shared/types';
 import { Sparkline } from './Charts';
 
@@ -22,10 +23,19 @@ export function Leaderboard({
   state: DeskState;
   onRunBacktest: (range?: BacktestRange) => void;
 }) {
+  const [selectedMode, setSelectedMode] = useState<BacktestMode>('portfolio');
   const bt = state.backtest;
   const activeRange: BacktestRange = bt?.range ?? '2y';
   const running = bt?.status === 'running';
-  const results = bt?.results ?? {};
+
+  const hasPortfolio = Boolean(
+    bt?.portfolioResults && Object.keys(bt.portfolioResults).length > 0
+  );
+  const effectiveMode: BacktestMode =
+    selectedMode === 'portfolio' && hasPortfolio ? 'portfolio' : 'independent';
+
+  const results =
+    (effectiveMode === 'portfolio' ? bt?.portfolioResults : bt?.results) ?? bt?.results ?? {};
 
   const rows = [...AUTO_STRATEGIES].sort((a, b) => {
     const ra = results[a];
@@ -62,6 +72,12 @@ export function Leaderboard({
   );
   const tfSummary = timeframes.length > 0 ? timeframes.join('/') : '1H/4H/1D';
 
+  const totalSkippedSignals = AUTO_STRATEGIES.reduce(
+    (acc, s) => acc + (results[s]?.skippedSignals ?? 0),
+    0
+  );
+  const capitalK = Math.round((bt?.capitalPerStrategy ?? state.riskConfig.capitalPerStrategy) / 1000);
+
   return (
     <section className="panel col-12">
       <div className="panel-header">
@@ -79,6 +95,29 @@ export function Leaderboard({
                   ? `回測失敗：${bt.error}`
                   : '未有回測'}
           </span>
+
+          <div className="tab-group" role="group" aria-label="回測模式">
+            <button
+              className={`tab-btn ${effectiveMode === 'portfolio' ? 'active' : ''}`}
+              disabled={!hasPortfolio}
+              title={
+                hasPortfolio
+                  ? '共享資金池、實盤倉位上限與跨標的集中度約束嘅真實組合回測'
+                  : '目前為舊版回測數據，撳「重新回測」即可生成組合實戰模式'
+              }
+              onClick={() => setSelectedMode('portfolio')}
+            >
+              組合實戰
+            </button>
+            <button
+              className={`tab-btn ${effectiveMode === 'independent' ? 'active' : ''}`}
+              title="各標的獨立回放嘅純策略統計（無資金池上限）"
+              onClick={() => setSelectedMode('independent')}
+            >
+              單標的純策略
+            </button>
+          </div>
+
           <div className="tab-group">
             {(['6m', '1y', '2y'] as const).map((r) => (
               <button
@@ -98,9 +137,24 @@ export function Leaderboard({
         </div>
       </div>
 
+      {bt?.status === 'done' && effectiveMode === 'portfolio' && (
+        <div className="portfolio-constraint-bar mono">
+          <span className="portfolio-mode-pill">
+            <Layers size={11} />
+            組合實戰約束
+          </span>
+          <span>
+            資金池 ${capitalK}k · 最多 {state.riskConfig.maxOpenPositions} 倉/策略 · 同方向上限{' '}
+            {state.riskConfig.maxSameDirectionPerStrategy ?? 6} · Crypto 上限{' '}
+            {state.riskConfig.maxCryptoPositionsPerStrategy ?? 4} · 過濾訊號{' '}
+            <strong className="text-amber">{totalSkippedSignals.toLocaleString()}</strong> 筆
+          </span>
+        </div>
+      )}
+
       {bt?.status === 'done' && !anyQualified && (
         <div className="verdict verdict-bad">
-          回測結論：雙向回測（LONG＋SHORT）中暫未有策略通過 IS＋OOS 資格審核（需交易 ≥ 15、PF ≥ 1.20、淨賺且樣本外 OOS PF ≥ 1.05 及正回報）。
+          回測結論（{effectiveMode === 'portfolio' ? '組合實戰' : '單標的純策略'}）：雙向回測（LONG＋SHORT）中暫未有策略通過 IS＋OOS 資格審核（需交易 ≥ 15、PF ≥ 1.20、淨賺且樣本外 OOS PF ≥ 1.05 及正回報）。
           {state.riskConfig.autoDisableLosers
             ? '已開「自動暫停未通過 IS+OOS 回測嘅策略」，系統唔會再開新倉。'
             : '而家仍然用模擬盤繼續測試，未有任何策略合資格用真錢。'}
@@ -108,7 +162,7 @@ export function Leaderboard({
       )}
       {bt?.status === 'done' && anyQualified && (
         <div className="verdict verdict-good">
-          雙向 LONG＋SHORT 驗證通過（總交易 ≥ 15、PF ≥ 1.20 且樣本外 OOS PF ≥ 1.05 及正回報）：
+          雙向 LONG＋SHORT 驗證通過（{effectiveMode === 'portfolio' ? '組合實戰' : '單標的純策略'} · 交易 ≥ 15、PF ≥ 1.20、OOS PF ≥ 1.05 及正回報）：
           <strong>{qualifiedList.map((s) => STRATEGY_LABELS[s]).join('、')}</strong>
           {allQualified
             ? `（全部 ${AUTO_STRATEGIES.length} 個策略均通過 IS＋OOS 雙重驗證）。`
@@ -132,12 +186,11 @@ export function Leaderboard({
               <th>淨回報</th>
               <th>最大回撤</th>
               <th title="Calmar 比率（淨回報 ÷ 最大回撤），≥ 3.0x 為機構級風險回報">回報/回撤</th>
-              <th className="th-group">樣本外 OOS PF</th>
-              <th>樣本外 OOS 回報</th>
-              <th>回測曲線</th>
-              <th className="th-group">模擬實盤：淨值</th>
-              <th>回報</th>
-              <th>交易 / 勝率</th>
+              <th className="th-group">OOS 樣本外</th>
+              <th>權益曲線</th>
+              <th className="th-group">實盤淨值</th>
+              <th>實盤回報</th>
+              <th>實盤勝率</th>
               <th>持倉</th>
             </tr>
           </thead>
@@ -184,7 +237,24 @@ export function Leaderboard({
                   <td className="td-group">
                     {r ? <span className="tf-badge">{r.timeframe.toUpperCase()}</span> : '—'}
                   </td>
-                  <td>{r ? r.trades : '—'}</td>
+                  <td
+                    title={
+                      r && effectiveMode === 'portfolio' && r.maxConcurrent != null
+                        ? `峰值同時持倉 ${r.maxConcurrent} 倉 · 因倉位/資金約束過濾 ${r.skippedSignals ?? 0} 筆訊號`
+                        : ''
+                    }
+                  >
+                    {r ? (
+                      <div className="bt-trades-cell">
+                        <span>{r.trades}</span>
+                        {effectiveMode === 'portfolio' && r.maxConcurrent != null && (
+                          <span className="bt-peak-tag">峰 {r.maxConcurrent} 倉</span>
+                        )}
+                      </div>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
                   <td
                     title={
                       r
@@ -242,29 +312,27 @@ export function Leaderboard({
                     {hasCalmar && r ? `${r.returnToDd.toFixed(2)}x` : '—'}
                   </td>
                   <td
-                    className={`td-group ${
-                      hasOos && r
-                        ? r.oosProfitFactor >= 1.05
-                          ? 'text-green'
-                          : 'text-red'
-                        : 'text-muted'
-                    }`}
-                    title={r ? `OOS ${r.oosTrades} 筆 · 勝率 ${r.oosWinRate}%` : ''}
+                    className="td-group"
+                    title={r ? `樣本外 OOS ${r.oosTrades} 筆 · 勝率 ${r.oosWinRate}% · PF ${r.oosProfitFactor.toFixed(2)}` : ''}
                   >
-                    {hasOos && r ? r.oosProfitFactor.toFixed(2) : '—'}
-                  </td>
-                  <td
-                    className={
-                      hasOos && r
-                        ? r.oosNetPnlPct > 0
-                          ? 'text-green'
-                          : 'text-red'
-                        : 'text-muted'
-                    }
-                    style={{ fontWeight: hasOos ? 700 : 400 }}
-                    title={r ? `OOS ${r.oosTrades} 筆 · 勝率 ${r.oosWinRate}%` : ''}
-                  >
-                    {hasOos && r ? pct(r.oosNetPnlPct) : '—'}
+                    {hasOos && r ? (
+                      <div className="oos-cell">
+                        <span
+                          className={r.oosProfitFactor >= 1.05 ? 'text-green' : 'text-red'}
+                          style={{ fontWeight: 600 }}
+                        >
+                          PF {r.oosProfitFactor.toFixed(2)}
+                        </span>
+                        <span
+                          className={r.oosNetPnlPct > 0 ? 'text-green' : 'text-red'}
+                          style={{ fontWeight: 700 }}
+                        >
+                          {pct(r.oosNetPnlPct)}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-muted">—</span>
+                    )}
                   </td>
                   <td>{r && r.curve.length > 1 ? <Sparkline points={r.curve} positive={r.netPnl >= 0} /> : '—'}</td>
                   <td className="td-group">${book.equity.toLocaleString('en-US', { maximumFractionDigits: 0 })}</td>

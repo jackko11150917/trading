@@ -1,4 +1,5 @@
 import type {
+  AssetClass,
   AutoStrategy,
   BacktestRange,
   BacktestReport,
@@ -37,15 +38,19 @@ export interface History {
   c1d: Candle[];
 }
 
-interface SimTrade {
+export interface SimTrade {
   strategy: AutoStrategy;
   symbol: string;
+  assetClass: AssetClass;
   side: PositionSide;
   entryTime: number;
   exitTime: number;
+  notional: number;
+  entryFee: number;
   pnl: number;
   pnlPct: number;
   holdBars: number;
+  priorityScore: number;
 }
 
 interface SimPosition extends ExitState {
@@ -55,6 +60,7 @@ interface SimPosition extends ExitState {
   realized: number;
   entryTime: number;
   entryIdx: number;
+  priorityScore: number;
 }
 
 function warmBarsFor(tf: StrategyTimeframe): number {
@@ -181,12 +187,16 @@ export function simulate(
     trades.push({
       strategy,
       symbol: item.symbol,
+      assetClass: item.assetClass,
       side: p.side,
       entryTime: p.entryTime,
       exitTime,
+      notional: p.notional,
+      entryFee: p.notional * fee,
       pnl: p.realized,
       pnlPct: p.notional > 0 ? (p.realized / p.notional) * 100 : 0,
       holdBars: idx - p.entryIdx,
+      priorityScore: p.priorityScore,
     });
   };
 
@@ -320,6 +330,30 @@ export function simulate(
     const notional = Math.min((capital * cfg.riskPerTradePct) / stopPct, capital * cfg.maxPositionPct);
     if (notional < 25) continue;
 
+    // Signal priority score at entry confirmation bar (volume expansion + 24h momentum + candle body)
+    const volStart = Math.max(0, i - 20);
+    let volSum = 0;
+    let volCount = 0;
+    for (let k = volStart; k < i; k++) {
+      const v = primary[k].volume;
+      if (Number.isFinite(v) && v > 0) {
+        volSum += v;
+        volCount++;
+      }
+    }
+    const volRatio =
+      volCount > 0 && volSum > 0 && Number.isFinite(bar.volume)
+        ? Math.min(5, Math.max(0, bar.volume / (volSum / volCount)))
+        : 1;
+    const refClose = primary[Math.max(0, i - barsPerDay)].close;
+    const absMove24h =
+      refClose > 0 && Number.isFinite(refClose)
+        ? Math.min(25, Math.abs((bar.close / refClose - 1) * 100))
+        : 0;
+    const barRange = bar.high - bar.low;
+    const bodyRatio = barRange > 0 ? Math.min(1, Math.abs(bar.close - bar.open) / barRange) : 0.5;
+    const priorityScore = volRatio * 20 + absMove24h * 2 + bodyRatio * 10;
+
     pos = {
       side: sig.side,
       entryPrice: entry,
@@ -341,6 +375,7 @@ export function simulate(
       realized: 0,
       entryTime: nextBar.time,
       entryIdx: i + 1,
+      priorityScore,
     };
   }
 
@@ -359,17 +394,28 @@ function summarize(
   trades: SimTrade[],
   capital: number,
   periodStart: number,
-  periodEnd: number
+  periodEnd: number,
+  portfolioEquityDD = false
 ): StrategyBacktestStats {
+  const safeCapital = capital > 0 ? capital : 10000;
   const sorted = [...trades].sort((a, b) => a.exitTime - b.exitTime);
   let cum = 0;
   let peak = 0;
   let maxDD = 0;
+  let peakEquity = safeCapital;
+  let maxDDPct = 0;
   const fullCurve: number[] = [0];
   for (const t of sorted) {
     cum += t.pnl;
     peak = Math.max(peak, cum);
     maxDD = Math.max(maxDD, peak - cum);
+    if (portfolioEquityDD) {
+      const equity = safeCapital + cum;
+      peakEquity = Math.max(peakEquity, equity);
+      if (peakEquity > 0) {
+        maxDDPct = Math.max(maxDDPct, ((peakEquity - equity) / peakEquity) * 100);
+      }
+    }
     fullCurve.push(cum);
   }
 
@@ -411,8 +457,10 @@ function summarize(
     .map(([symbol, v]) => ({ symbol, pnl: Number(v.pnl.toFixed(2)), trades: v.trades }))
     .sort((a, b) => b.pnl - a.pnl);
 
-  const netPnlPct = Number(((cum / capital) * 100).toFixed(2));
-  const maxDrawdownPct = Number(((maxDD / capital) * 100).toFixed(2));
+  const netPnlPct = Number(((cum / safeCapital) * 100).toFixed(2));
+  const maxDrawdownPct = portfolioEquityDD
+    ? Number(maxDDPct.toFixed(2))
+    : Number(((maxDD / safeCapital) * 100).toFixed(2));
   const returnToDd =
     maxDrawdownPct > 0 ? Number((netPnlPct / maxDrawdownPct).toFixed(2)) : netPnlPct > 0 ? 99 : 0;
 
@@ -439,10 +487,148 @@ function summarize(
     oosWinRate: oosTradesList.length ? Number(((oosWins.length / oosTradesList.length) * 100).toFixed(1)) : 0,
     oosProfitFactor:
       oosGrossLoss > 0 ? Number((oosGrossProfit / oosGrossLoss).toFixed(2)) : oosGrossProfit > 0 ? 99 : 0,
-    oosNetPnlPct: Number(((oosNetPnl / capital) * 100).toFixed(2)),
+    oosNetPnlPct: Number(((oosNetPnl / safeCapital) * 100).toFixed(2)),
     curve: curve.map((v) => Number(v.toFixed(2))),
     bestSymbols: symbolRows.filter((r) => r.pnl > 0).slice(0, 3),
     worstSymbols: symbolRows.filter((r) => r.pnl < 0).slice(-3).reverse(),
+  };
+}
+
+/**
+ * Chronological event-driven portfolio allocator: replays candidate trades under
+ * shared cash, dynamic equity scaling, maxOpenPositions, crypto/direction concentration
+ * caps, and same-bar signal priority ranking.
+ */
+export function simulatePortfolio(
+  strategy: AutoStrategy,
+  timeframe: StrategyTimeframe,
+  rawTrades: SimTrade[],
+  cfg: RiskConfig,
+  capital: number,
+  periodStart: number,
+  periodEnd: number
+): StrategyBacktestStats {
+  const safeCapital = capital > 0 ? capital : 10000;
+  const fee = Math.max(0, cfg.feeBps) / 10_000;
+  const maxOpen = Math.max(1, cfg.maxOpenPositions ?? 8);
+  const maxCrypto = Math.max(1, cfg.maxCryptoPositionsPerStrategy ?? 4);
+  const maxSameDir = Math.max(1, cfg.maxSameDirectionPerStrategy ?? 6);
+
+  const candidates = [...rawTrades].sort((a, b) => {
+    if (a.entryTime !== b.entryTime) return a.entryTime - b.entryTime;
+    if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
+    return a.symbol.localeCompare(b.symbol);
+  });
+
+  interface OpenSlot {
+    trade: SimTrade;
+    margin: number;
+    scale: number;
+  }
+
+  let cash = safeCapital;
+  let maxConcurrent = 0;
+  let skippedSignals = 0;
+  const openPositions: OpenSlot[] = [];
+  const accepted: SimTrade[] = [];
+
+  const closeBefore = (cutoffTime: number) => {
+    const closing: OpenSlot[] = [];
+    let write = 0;
+    for (let i = 0; i < openPositions.length; i++) {
+      const slot = openPositions[i];
+      if (slot.trade.exitTime < cutoffTime) {
+        closing.push(slot);
+      } else {
+        openPositions[write++] = slot;
+      }
+    }
+    openPositions.length = write;
+    if (closing.length > 1) {
+      closing.sort((a, b) => a.trade.exitTime - b.trade.exitTime);
+    }
+    for (const slot of closing) {
+      const realizedPnl = slot.trade.pnl * slot.scale;
+      cash += slot.margin + realizedPnl;
+      if (!Number.isFinite(cash)) cash = 0;
+      const scaledNotional = slot.trade.notional * slot.scale;
+      accepted.push({
+        ...slot.trade,
+        notional: scaledNotional,
+        entryFee: slot.trade.entryFee * slot.scale,
+        pnl: realizedPnl,
+        pnlPct: scaledNotional > 0 ? (realizedPnl / scaledNotional) * 100 : slot.trade.pnlPct,
+      });
+    }
+  };
+
+  for (const candidate of candidates) {
+    closeBefore(candidate.entryTime);
+
+    if (openPositions.length >= maxOpen) {
+      skippedSignals++;
+      continue;
+    }
+
+    let openCrypto = 0;
+    let openSameDir = 0;
+    let openMarginSum = 0;
+    for (const slot of openPositions) {
+      if (slot.trade.assetClass === 'crypto') openCrypto++;
+      if (slot.trade.side === candidate.side) openSameDir++;
+      openMarginSum += slot.margin;
+    }
+
+    if (candidate.assetClass === 'crypto' && openCrypto >= maxCrypto) {
+      skippedSignals++;
+      continue;
+    }
+    if (openSameDir >= maxSameDir) {
+      skippedSignals++;
+      continue;
+    }
+
+    const currentEquity = cash + openMarginSum;
+    if (!(currentEquity > 0) || cash < 25 || !(candidate.notional > 0)) {
+      skippedSignals++;
+      continue;
+    }
+
+    const equityScale = Math.max(0.25, Math.min(3.0, currentEquity / safeCapital));
+    let scale = equityScale;
+    let scaledNotional = candidate.notional * scale;
+    let requiredMargin = scaledNotional * (1 + fee);
+
+    if (requiredMargin > cash) {
+      const maxNotional = cash / (1 + fee);
+      if (maxNotional < 25) {
+        skippedSignals++;
+        continue;
+      }
+      scale = maxNotional / candidate.notional;
+      scaledNotional = maxNotional;
+      requiredMargin = cash;
+    }
+
+    if (scaledNotional < 25) {
+      skippedSignals++;
+      continue;
+    }
+
+    cash = Math.max(0, cash - requiredMargin);
+    openPositions.push({ trade: candidate, margin: requiredMargin, scale });
+    if (openPositions.length > maxConcurrent) {
+      maxConcurrent = openPositions.length;
+    }
+  }
+
+  closeBefore(Infinity);
+
+  const stats = summarize(strategy, timeframe, accepted, safeCapital, periodStart, periodEnd, true);
+  return {
+    ...stats,
+    maxConcurrent,
+    skippedSignals,
   };
 }
 
@@ -514,12 +700,25 @@ export async function runBacktest(
   }
 
   const results: BacktestReport['results'] = {};
+  const portfolioResults: BacktestReport['portfolioResults'] = {};
   for (const strategy of AUTO_STRATEGIES) {
     const tf = STRATEGY_TIMEFRAME[strategy];
     results[strategy] = summarize(strategy, tf, allTrades[strategy], capital, span[tf].from, span[tf].to);
+    portfolioResults[strategy] = simulatePortfolio(
+      strategy,
+      tf,
+      allTrades[strategy],
+      cfg,
+      capital,
+      span[tf].from,
+      span[tf].to
+    );
   }
 
   const tfList = Array.from(tfUsed).join(' / ');
+  const maxOpen = Math.max(1, cfg.maxOpenPositions ?? 8);
+  const maxCrypto = Math.max(1, cfg.maxCryptoPositionsPerStrategy ?? 4);
+  const maxSameDir = Math.max(1, cfg.maxSameDirectionPerStrategy ?? 6);
 
   return {
     status: 'done',
@@ -532,12 +731,13 @@ export async function runBacktest(
     capitalPerStrategy: capital,
     riskPerTradePct: cfg.riskPerTradePct,
     results,
+    portfolioResults,
     notes: [
       `1H / 4H / 1D 雙向回測（LONG＋SHORT）＋ ATR Chandelier 移動止盈（區間 ${spec.label}，週期 ${tfList.toUpperCase()}，涵蓋 ${usable.length} 個高流動性市場）；每筆冒 ${(cfg.riskPerTradePct * 100).toFixed(1)}% 風險（上限 ${(cfg.maxPositionPct * 100).toFixed(0)}% 資金），已計手續費 ${cfg.feeBps}bps＋雙向不利滑點 ${cfg.slippageBps}bps。`,
       '訊號喺 K 線收市確認，下一根開市價入場（零未來函數偷睇）；同一根 K 同時掂止損同目標，一律當止損（保守估算）。',
       '樣本內／樣本外（IS/OOS）按時間順序以 60% / 40% 切分；合資格標準需總交易 ≥ 15、PF ≥ 1.20、淨賺且 OOS（≥ 5 筆）PF ≥ 1.05 及淨賺。',
       `「動能＋新聞」策略冇歷史新聞數據，回測只計技術動能（1D ADX≤22 低波區 EMA12/26 零軸翻轉＋Chandelier 移動止盈），實盤會自動疊加新聞催化／反向否決。`,
-      '每個標的獨立模擬，冇計多個標的同時持倉嘅資金重疊；過往回測唔代表將來回報。',
+      `提供兩種回測視角：「組合實戰模式」共用 $${capital.toLocaleString()} 現金池＋動態權益倉位縮放（0.25x–3.0x），套用同時持倉上限 ${maxOpen}、Crypto 上限 ${maxCrypto}、同方向上限 ${maxSameDir}，同 K 線訊號按量能＋動能強度排序入場；「單標的純策略模式」逐個市場獨立模擬純訊號優勢（作為策略資格審核基準）。過往回測唔代表將來回報。`,
     ],
   };
 }

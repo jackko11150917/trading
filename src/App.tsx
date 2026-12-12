@@ -31,6 +31,7 @@ import type {
 import { AUTO_STRATEGIES, STRATEGY_LABELS } from '../shared/types';
 import { CandleChart, EquityChart, Sparkline } from './components/Charts';
 import { Leaderboard } from './components/Leaderboard';
+import { LiveAnalytics } from './components/LiveAnalytics';
 import { RiskModal } from './components/RiskModal';
 
 function formatMoney(n: number): string {
@@ -518,9 +519,32 @@ export function App() {
               <Brain size={14} className="text-cyan" />
               Multi-Agent 五策略協作中樞
             </div>
-            <span className="mono text-muted" style={{ fontSize: 11 }}>
-              上次掃描：{state.lastCycleAt ? formatTime(state.lastCycleAt) : '初始化中'}
-            </span>
+            <div className="panel-header-actions">
+              <button
+                type="button"
+                className="status-pill-btn mono"
+                onClick={() => setShowRiskModal(true)}
+                title={`Telegram: ${state.alerts?.telegramConfigured ? '已連線' : '未設定'} · Discord: ${state.alerts?.discordConfigured ? '已連線' : '未設定'} · AI: ${state.llmEnabled ? `Gemini 已啟用${state.llmProvider ? ` (${state.llmProvider})` : ''}` : '免費規則模式'}（點擊設定）`}
+              >
+                <span className="status-pill-item">
+                  <span className={`conn-dot ${state.alerts?.telegramConfigured ? 'ok' : ''}`} />
+                  TG
+                </span>
+                <span className="status-pill-sep">·</span>
+                <span className="status-pill-item">
+                  <span className={`conn-dot ${state.alerts?.discordConfigured ? 'ok' : ''}`} />
+                  DC
+                </span>
+                <span className="status-pill-sep">·</span>
+                <span className="status-pill-item">
+                  <span className={`conn-dot ${state.llmEnabled ? 'ai' : ''}`} />
+                  {state.llmEnabled ? 'AI' : '規則'}
+                </span>
+              </button>
+              <span className="mono text-muted" style={{ fontSize: 11 }}>
+                上次掃描：{state.lastCycleAt ? formatTime(state.lastCycleAt) : '初始化中'}
+              </span>
+            </div>
           </div>
           <div className="panel-body">
             <div className="agents-row">
@@ -1261,7 +1285,14 @@ export function App() {
                         {t.realizedPnl != null ? (
                           <span className={t.realizedPnl >= 0 ? 'text-green' : 'text-red'}>
                             {t.realizedPnl >= 0 ? '+' : ''}
-                            {formatMoney(t.realizedPnl)} ({t.reason})
+                            {formatMoney(t.realizedPnl)}
+                            {typeof t.rMultiple === 'number' && Number.isFinite(t.rMultiple) && (
+                              <span className="trade-r-tag">
+                                {t.rMultiple >= 0 ? '+' : ''}
+                                {t.rMultiple.toFixed(2)}R
+                              </span>
+                            )}{' '}
+                            ({t.reason})
                           </span>
                         ) : (
                           <span className="text-muted">{t.reason}</span>
@@ -1274,11 +1305,17 @@ export function App() {
             )}
           </div>
         </section>
+
+        {/* Row 4: Live Performance Analytics */}
+        <LiveAnalytics state={state} />
       </main>
 
       {showRiskModal && (
         <RiskModal
           config={state.riskConfig}
+          alerts={state.alerts}
+          llmEnabled={state.llmEnabled}
+          llmProvider={state.llmProvider}
           onClose={() => setShowRiskModal(false)}
           onSave={handleSaveRisk}
           onReset={handleReset}
