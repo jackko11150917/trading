@@ -1186,7 +1186,7 @@ export function App() {
                               fontSize: 10,
                               color: 'var(--text-muted)',
                               fontFamily: 'var(--font-sans)',
-                              maxWidth: 210,
+                              maxWidth: 165,
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',

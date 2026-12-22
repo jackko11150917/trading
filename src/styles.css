@@ -1673,8 +1673,18 @@ tr.selected-row {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.toggle-grid.toggle-strategies .toggle-pill:first-child {
-  grid-column: span 2;
+.scanner-table th,
+.scanner-table td,
+.positions-table th,
+.positions-table td {
+  padding: 6px 6px;
+  font-size: 11px;
+}
+
+.scanner-table .strat-badge,
+.positions-table .strat-badge {
+  font-size: 9.5px;
+  padding: 1px 5px;
 }
 
 .be-badge {
