@@ -27,11 +27,10 @@ export function RiskModal({
   onSave,
   onReset,
 }: Props) {
+  const [enableXsFlowEngine, setXsFlow] = useState(config.enableXsFlowEngine ?? true);
+  const [enableXsAlphaEngine, setXsAlpha] = useState(config.enableXsAlphaEngine ?? true);
   const [enableScalpEngine, setScalp] = useState(config.enableScalpEngine ?? true);
-  const [enableSmcEngine, setSmc] = useState(config.enableSmcEngine);
-  const [enableStructureEngine, setStructure] = useState(config.enableStructureEngine);
-  const [enableSurgeEngine, setSurge] = useState(config.enableSurgeEngine);
-  const [enableMomentumEngine, setMomentum] = useState(config.enableMomentumEngine);
+  const [enableSmcEngine, setSmc] = useState(config.enableSmcEngine ?? true);
   const [autoDisableLosers, setAutoDisable] = useState(config.autoDisableLosers);
 
   const [riskPerTradePct, setRisk] = useState(Number((config.riskPerTradePct * 100).toFixed(2)));
@@ -39,10 +38,10 @@ export function RiskModal({
   const [maxOpenPositions, setMaxOpen] = useState(config.maxOpenPositions);
   const [maxStrategiesPerSymbol, setMaxStratPerSym] = useState(config.maxStrategiesPerSymbol ?? 3);
   const [maxCryptoPositionsPerStrategy, setMaxCrypto] = useState(
-    config.maxCryptoPositionsPerStrategy ?? 4
+    config.maxCryptoPositionsPerStrategy ?? 8
   );
   const [maxSameDirectionPerStrategy, setMaxSameDir] = useState(
-    config.maxSameDirectionPerStrategy ?? 6
+    config.maxSameDirectionPerStrategy ?? 8
   );
   const [dailyLossLimitPct, setDaily] = useState(
     Number((config.dailyLossLimitPct * 100).toFixed(1))
@@ -68,23 +67,22 @@ export function RiskModal({
     setSaving(true);
     try {
       await onSave({
+        enableXsFlowEngine,
+        enableXsAlphaEngine,
         enableScalpEngine,
         enableSmcEngine,
-        enableStructureEngine,
-        enableSurgeEngine,
-        enableMomentumEngine,
         autoDisableLosers,
         riskPerTradePct: clamp(riskPerTradePct / 100, 0.0025, 0.03, config.riskPerTradePct),
         maxPositionPct: clamp(maxPositionPct / 100, 0.05, 0.5, config.maxPositionPct),
         maxOpenPositions: Math.round(clamp(maxOpenPositions, 1, 20, config.maxOpenPositions)),
         maxStrategiesPerSymbol: Math.round(
-          clamp(maxStrategiesPerSymbol, 1, 5, config.maxStrategiesPerSymbol ?? 3)
+          clamp(maxStrategiesPerSymbol, 1, 4, config.maxStrategiesPerSymbol ?? 3)
         ),
         maxCryptoPositionsPerStrategy: Math.round(
-          clamp(maxCryptoPositionsPerStrategy, 1, 20, config.maxCryptoPositionsPerStrategy ?? 4)
+          clamp(maxCryptoPositionsPerStrategy, 1, 20, config.maxCryptoPositionsPerStrategy ?? 8)
         ),
         maxSameDirectionPerStrategy: Math.round(
-          clamp(maxSameDirectionPerStrategy, 2, 20, config.maxSameDirectionPerStrategy ?? 6)
+          clamp(maxSameDirectionPerStrategy, 2, 20, config.maxSameDirectionPerStrategy ?? 8)
         ),
         dailyLossLimitPct: clamp(dailyLossLimitPct / 100, 0.01, 0.25, config.dailyLossLimitPct),
         notificationsEnabled,
@@ -195,11 +193,10 @@ export function RiskModal({
           <div>
             <div className="modal-section-label">策略開關</div>
             <div className="toggle-grid toggle-strategies">
-              {strategyToggle(enableScalpEngine, setScalp, '短線狙擊 (1H)', '1H', 'SCALP_1H')}
-              {strategyToggle(enableSmcEngine, setSmc, 'SMC 聰明錢', '4H', 'SMC')}
-              {strategyToggle(enableStructureEngine, setStructure, '1-2-3 結構', '4H', 'STRUCTURE_123')}
-              {strategyToggle(enableSurgeEngine, setSurge, '爆升快炒', '1D', 'SURGE_SCALP')}
-              {strategyToggle(enableMomentumEngine, setMomentum, '動能＋新聞', '1D', 'NEWS_CATALYST')}
+              {strategyToggle(enableXsFlowEngine, setXsFlow, 'AI 截面資金流 (L+S)', '1H', 'XS_FLOW')}
+              {strategyToggle(enableXsAlphaEngine, setXsAlpha, 'Beta 中性 Alpha (L+S)', '1H', 'XS_ALPHA')}
+              {strategyToggle(enableScalpEngine, setScalp, '短線狙擊 v2 (空頭)', '1H', 'SCALP_1H')}
+              {strategyToggle(enableSmcEngine, setSmc, 'SMC 快打 v2 (空頭)', '4H→1H', 'SMC')}
             </div>
           </div>
 
@@ -265,7 +262,7 @@ export function RiskModal({
                 <input
                   type="number"
                   min={1}
-                  max={5}
+                  max={4}
                   value={maxStrategiesPerSymbol}
                   onChange={(e) => setMaxStratPerSym(Number(e.target.value))}
                 />
@@ -359,7 +356,7 @@ export function RiskModal({
           </div>
 
           <div className="text-muted" style={{ fontSize: 11, lineHeight: 1.55 }}>
-            {AUTO_STRATEGIES.length} 個策略各自 $10,000（預設每單冒 0.5% 風險、每策略上限 8 倉），於 1H／4H／1D 週期雙向運行（順勢做多／做空），採用結構或 ATR 動態止損並設移動止盈追蹤。改完設定之後撳「重新回測」，就會用新參數重新驗證 IS＋OOS 表現。
+            {AUTO_STRATEGIES.length} 個 AI 快打引擎各自 ${config.capitalPerStrategy.toLocaleString()}（預設每單冒 1.0% 風險、每策略上限 8 倉），全 24/7 專攻高流動性 Crypto（平均持倉 14–23 小時），結合跨幣截面統計、OLS 去 Beta、ATR 移動止盈與 36h 限時周轉。改完設定後撳「重新回測」即可驗證 IS＋OOS 表現。
           </div>
 
           <div className="modal-footer-row">

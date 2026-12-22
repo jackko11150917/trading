@@ -3,7 +3,6 @@ import { computeTechnicalSignals } from './indicators.js';
 import { analyzeScalp1h } from './scalp.js';
 import { analyzeSmc } from './smc.js';
 import { isUsMarketOpen } from './strategies.js';
-import { detectSurge, evaluateStructureChecklist } from './structure.js';
 import { WATCHLIST, WATCHLIST_BY_SYMBOL } from './watchlist.js';
 
 const USER_AGENT =
@@ -380,8 +379,6 @@ async function fetchOneMarket(item: WatchlistItem, _minSurgeScore: number): Prom
 
     const tech = computeTechnicalSignals(candles1h.length >= 22 ? candles1h : candles1d, change24hPct);
     const scalp = analyzeScalp1h(candles1h, candles1d, price);
-    const structure = evaluateStructureChecklist(candles4h, candles1d, price);
-    const surge = detectSurge(candles1d, price);
     const smc = analyzeSmc(candles4h, price);
 
     return {
@@ -405,8 +402,6 @@ async function fetchOneMarket(item: WatchlistItem, _minSurgeScore: number): Prom
       marketOpen: item.assetClass === 'crypto' ? true : isUsMarketOpen(),
       sparkline: tech.sparkline,
       scalp,
-      structure,
-      surge,
       smc,
       updatedAt: new Date().toISOString(),
       source: item.assetClass === 'crypto' ? 'Binance' : 'Yahoo Finance',

@@ -76,7 +76,7 @@ export function Leaderboard({
     (acc, s) => acc + (results[s]?.skippedSignals ?? 0),
     0
   );
-  const capitalK = Math.round((bt?.capitalPerStrategy ?? state.riskConfig.capitalPerStrategy) / 1000);
+  const capitalK = ((bt?.capitalPerStrategy ?? state.riskConfig.capitalPerStrategy) / 1000).toFixed(1).replace(/\.0$/, '');
 
   return (
     <section className="panel col-12">
@@ -145,8 +145,8 @@ export function Leaderboard({
           </span>
           <span>
             資金池 ${capitalK}k · 最多 {state.riskConfig.maxOpenPositions} 倉/策略 · 同方向上限{' '}
-            {state.riskConfig.maxSameDirectionPerStrategy ?? 6} · Crypto 上限{' '}
-            {state.riskConfig.maxCryptoPositionsPerStrategy ?? 4} · 過濾訊號{' '}
+            {state.riskConfig.maxSameDirectionPerStrategy ?? 8} · Crypto 上限{' '}
+            {state.riskConfig.maxCryptoPositionsPerStrategy ?? 8} · 過濾訊號{' '}
             <strong className="text-amber">{totalSkippedSignals.toLocaleString()}</strong> 筆
           </span>
         </div>
@@ -235,7 +235,13 @@ export function Leaderboard({
                     </span>
                   </td>
                   <td className="td-group">
-                    {r ? <span className="tf-badge">{r.timeframe.toUpperCase()}</span> : '—'}
+                    {r ? (
+                      <span className="tf-badge">
+                        {s === 'SMC' ? '4H→1H' : r.timeframe.toUpperCase()}
+                      </span>
+                    ) : (
+                      '—'
+                    )}
                   </td>
                   <td
                     title={

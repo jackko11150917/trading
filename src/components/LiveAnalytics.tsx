@@ -238,20 +238,20 @@ export function LiveAnalytics({ state }: { state: DeskState }) {
     [state.trades]
   );
 
-  const stockStats = useMemo(
+  const xsStats = useMemo(
     () =>
       computeBucket(
-        closedTrades.filter((t) => t.assetClass === 'stock'),
-        state.positions.filter((p) => p.assetClass === 'stock')
+        closedTrades.filter((t) => t.strategy === 'XS_FLOW' || t.strategy === 'XS_ALPHA'),
+        state.positions.filter((p) => p.strategy === 'XS_FLOW' || p.strategy === 'XS_ALPHA')
       ),
     [closedTrades, state.positions]
   );
 
-  const cryptoStats = useMemo(
+  const sniperStats = useMemo(
     () =>
       computeBucket(
-        closedTrades.filter((t) => t.assetClass === 'crypto'),
-        state.positions.filter((p) => p.assetClass === 'crypto')
+        closedTrades.filter((t) => t.strategy === 'SCALP_1H' || t.strategy === 'SMC'),
+        state.positions.filter((p) => p.strategy === 'SCALP_1H' || p.strategy === 'SMC')
       ),
     [closedTrades, state.positions]
   );
@@ -324,14 +324,14 @@ export function LiveAnalytics({ state }: { state: DeskState }) {
     return { profitFactor, avgR, best, worst, rCount: rValues.length, buckets, maxBucket };
   }, [closedTrades]);
 
-  const totalOpenNotional = stockStats.openNotional + cryptoStats.openNotional;
+  const totalOpenNotional = xsStats.openNotional + sniperStats.openNotional;
 
   return (
     <section className="panel col-12">
       <div className="panel-header">
         <div className="panel-title">
           <BarChart3 size={14} className="text-cyan" />
-          實盤績效分析中心（淨值曲線 · 資產類別 · 多空分項 · R 倍數分佈）
+          實盤績效分析中心（淨值曲線 · AI 雙引擎分項 · 多空對比 · R 倍數分佈）
         </div>
         <div className="panel-header-actions mono">
           <span className="pill">已平倉 {closedTrades.length} 筆</span>
@@ -353,8 +353,8 @@ export function LiveAnalytics({ state }: { state: DeskState }) {
               <span>
                 <strong>等待首筆實盤收線成交</strong>
                 {state.positions.length > 0
-                  ? ` — 目前已有 ${state.positions.length} 個實盤持倉運行中（美股 ${stockStats.openCount} 倉 · Crypto ${cryptoStats.openCount} 倉 ｜ 做多 ${longStats.openCount} · 做空 ${shortStats.openCount} · 投入市值 ${formatCompactMoney(totalOpenNotional)}），平倉後將自動統計 PF 與 R 倍數分佈。`
-                  : ' — 5 大引擎雙向掃描中，開倉並平倉後將自動彙整實盤勝率、PF 與 R 倍數分佈。'}
+                  ? ` — 目前已有 ${state.positions.length} 個 24/7 實盤持倉運行中（AI 截面 ${xsStats.openCount} 倉 · 快打狙擊 ${sniperStats.openCount} 倉 ｜ 做多 ${longStats.openCount} · 做空 ${shortStats.openCount} · 投入市值 ${formatCompactMoney(totalOpenNotional)}），平倉後將自動統計 PF 與 R 倍數分佈。`
+                  : ' — 4 大 AI 引擎 24/7 實時監控 40 隻高流動性 Crypto，開倉並平倉後將自動彙整實盤勝率、PF 與 R 倍數分佈。'}
               </span>
             </div>
             {state.positions.length > 0 && (
@@ -380,55 +380,55 @@ export function LiveAnalytics({ state }: { state: DeskState }) {
             <div className="analytics-card">
               <div className="analytics-card-head">
                 <span className="analytics-sub-label">
-                  <Layers size={11} className="text-cyan" /> 美股 vs Crypto 分項表現
+                  <Layers size={11} className="text-cyan" /> AI 截面雙引擎 vs 快打狙擊雙引擎
                 </span>
                 <span className="mono text-muted" style={{ fontSize: 10 }}>
-                  持倉 {stockStats.openCount} / {cryptoStats.openCount}
+                  持倉 {xsStats.openCount} / {sniperStats.openCount}
                 </span>
               </div>
               <div className="split-pair">
                 <div className="split-tile">
                   <div className="split-tile-top">
-                    <span className="split-title">美股 / ETF</span>
-                    <span className="chip chip-off mono">{stockStats.openCount} 倉</span>
+                    <span className="split-title">AI 截面 (資金流＋Alpha)</span>
+                    <span className="chip chip-off mono">{xsStats.openCount} 倉</span>
                   </div>
-                  <div className={`split-main mono ${stockStats.realizedPnl >= 0 ? 'text-green' : 'text-red'}`}>
-                    {formatCompactMoney(stockStats.realizedPnl, true)}
+                  <div className={`split-main mono ${xsStats.realizedPnl >= 0 ? 'text-green' : 'text-red'}`}>
+                    {formatCompactMoney(xsStats.realizedPnl, true)}
                     <span className="split-tag">已實現</span>
                   </div>
                   <div className="split-rows mono">
                     <span>
                       浮動{' '}
-                      <strong className={stockStats.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>
-                        {formatCompactMoney(stockStats.unrealizedPnl, true)}
+                      <strong className={xsStats.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>
+                        {formatCompactMoney(xsStats.unrealizedPnl, true)}
                       </strong>
                     </span>
                     <span>
-                      平倉 <strong>{stockStats.closedCount}</strong> · 勝率{' '}
-                      <strong>{stockStats.winRate !== null ? `${stockStats.winRate}%` : '—'}</strong>
+                      平倉 <strong>{xsStats.closedCount}</strong> · 勝率{' '}
+                      <strong>{xsStats.winRate !== null ? `${xsStats.winRate}%` : '—'}</strong>
                     </span>
                   </div>
                 </div>
 
                 <div className="split-tile">
                   <div className="split-tile-top">
-                    <span className="split-title">Crypto 24/7</span>
-                    <span className="chip chip-off mono">{cryptoStats.openCount} 倉</span>
+                    <span className="split-title">快打狙擊 (短線v2＋SMC)</span>
+                    <span className="chip chip-off mono">{sniperStats.openCount} 倉</span>
                   </div>
-                  <div className={`split-main mono ${cryptoStats.realizedPnl >= 0 ? 'text-green' : 'text-red'}`}>
-                    {formatCompactMoney(cryptoStats.realizedPnl, true)}
+                  <div className={`split-main mono ${sniperStats.realizedPnl >= 0 ? 'text-green' : 'text-red'}`}>
+                    {formatCompactMoney(sniperStats.realizedPnl, true)}
                     <span className="split-tag">已實現</span>
                   </div>
                   <div className="split-rows mono">
                     <span>
                       浮動{' '}
-                      <strong className={cryptoStats.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>
-                        {formatCompactMoney(cryptoStats.unrealizedPnl, true)}
+                      <strong className={sniperStats.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>
+                        {formatCompactMoney(sniperStats.unrealizedPnl, true)}
                       </strong>
                     </span>
                     <span>
-                      平倉 <strong>{cryptoStats.closedCount}</strong> · 勝率{' '}
-                      <strong>{cryptoStats.winRate !== null ? `${cryptoStats.winRate}%` : '—'}</strong>
+                      平倉 <strong>{sniperStats.closedCount}</strong> · 勝率{' '}
+                      <strong>{sniperStats.winRate !== null ? `${sniperStats.winRate}%` : '—'}</strong>
                     </span>
                   </div>
                 </div>

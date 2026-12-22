@@ -1,4 +1,5 @@
 import type { AssetClass, BrokerMode, RiskConfig, TradeAction } from '../shared/types.js';
+import { roundPrice } from './priceFormat.js';
 
 export interface OrderRequest {
   symbol: string;
@@ -33,7 +34,7 @@ export class PaperBroker implements BrokerAdapter {
       ? order.referencePrice * (1 + slippageFactor)
       : order.referencePrice * (1 - slippageFactor);
 
-    const fillPrice = Number(rawFillPrice.toFixed(order.referencePrice < 10 ? 5 : 2));
+    const fillPrice = roundPrice(rawFillPrice);
     const notional = Number((fillPrice * order.quantity).toFixed(2));
     const fee = Number((notional * (riskConfig.feeBps / 10_000)).toFixed(2));
 

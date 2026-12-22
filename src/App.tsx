@@ -44,11 +44,16 @@ function formatMoney(n: number): string {
 }
 
 function formatPrice(n: number): string {
-  if (n >= 1000) {
+  const abs = Math.abs(n);
+  if (!Number.isFinite(abs)) return '$0';
+  if (abs >= 1000) {
     return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
-  if (n >= 1) return `$${n.toFixed(2)}`;
-  return `$${n.toFixed(4)}`;
+  if (abs >= 100) return `$${n.toFixed(2)}`;
+  if (abs >= 1) return `$${n.toFixed(4)}`;
+  if (abs >= 0.01) return `$${n.toFixed(5)}`;
+  if (abs >= 0.0001) return `$${n.toFixed(7)}`;
+  return `$${n.toFixed(9)}`;
 }
 
 function formatTime(iso: string): string {
@@ -76,11 +81,10 @@ type LedgerFilter = 'ALL' | AutoStrategy;
 
 const LEDGER_FILTER_CHIPS: Array<{ id: LedgerFilter; label: string }> = [
   { id: 'ALL', label: '全部' },
-  { id: 'SCALP_1H', label: '短線狙擊' },
-  { id: 'SMC', label: 'SMC' },
-  { id: 'STRUCTURE_123', label: '1-2-3' },
-  { id: 'SURGE_SCALP', label: '爆升' },
-  { id: 'NEWS_CATALYST', label: '動能' },
+  { id: 'XS_FLOW', label: 'AI資金流' },
+  { id: 'XS_ALPHA', label: '去Beta Alpha' },
+  { id: 'SCALP_1H', label: '短線v2' },
+  { id: 'SMC', label: 'SMC快打' },
 ];
 
 function RMultipleBar({ position }: { position: Position }) {
@@ -188,10 +192,10 @@ function RMultipleBar({ position }: { position: Position }) {
 
 export function App() {
   const [state, setState] = useState<DeskState | null>(null);
-  const [selectedSymbol, setSelectedSymbol] = useState<string>('NVDA');
-  const [chartTf, setChartTf] = useState<'15m' | '1h' | '4h' | '1d'>('4h');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('BTC-USD');
+  const [chartTf, setChartTf] = useState<'15m' | '1h' | '4h' | '1d'>('1h');
   const [candles, setCandles] = useState<Candle[]>([]);
-  const [marketFilter, setMarketFilter] = useState<'all' | 'stock' | 'crypto'>('all');
+  const [marketFilter, setMarketFilter] = useState<'all' | 'signals' | 'outliers'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [bottomTab, setBottomTab] = useState<'positions' | 'trades'>('positions');
   const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>('ALL');
@@ -287,7 +291,11 @@ export function App() {
     const base =
       marketFilter === 'all'
         ? state.markets
-        : state.markets.filter((m) => m.assetClass === marketFilter);
+        : marketFilter === 'signals'
+          ? state.markets.filter((m) => (m.activeSignals?.length ?? 0) > 0)
+          : state.markets.filter(
+              (m) => Math.abs(m.xs?.compZ ?? 0) >= 1.5 || Math.abs(m.xs?.alphaZ ?? 0) >= 1.2
+            );
     const q = searchQuery.trim().toLowerCase();
     if (!q) return base;
     return base.filter(
@@ -311,11 +319,10 @@ export function App() {
     const items = bottomTab === 'positions' ? state?.positions ?? [] : state?.trades ?? [];
     const counts: Record<LedgerFilter, number> = {
       ALL: items.length,
+      XS_FLOW: 0,
+      XS_ALPHA: 0,
       SCALP_1H: 0,
       SMC: 0,
-      STRUCTURE_123: 0,
-      SURGE_SCALP: 0,
-      NEWS_CATALYST: 0,
     };
     for (const item of items) {
       if (item.strategy in counts) {
@@ -386,37 +393,16 @@ export function App() {
   if (!state) {
     return (
       <div className="desk-shell" style={{ justifyContent: 'center', alignItems: 'center' }}>
-        <div className="mono text-muted">正在連線至 Aegis Desk 5 策略量化終端實時行情系統...</div>
+        <div className="mono text-muted">正在連線至 Aegis Desk v7 AI 量化終端實時行情系統...</div>
       </div>
     );
   }
 
+  const xs = selectedMarket?.xs;
   const scalp = selectedMarket?.scalp;
-  const struct = selectedMarket?.structure;
-  const surge = selectedMarket?.surge;
   const smc = selectedMarket?.smc;
-  const surgeDir: 'LONG' | 'SHORT' | null = surge
-    ? surge.side ??
-      (surge.isSurging
-        ? surge.velocityPct < 0 || surge.breakoutPct < 0 || /跌破|向下|SHORT|空/.test(surge.reason)
-          ? 'SHORT'
-          : 'LONG'
-        : /跌破|向下|SHORT|空/.test(surge.reason)
-          ? 'SHORT'
-          : /突破|向上|LONG|多/.test(surge.reason)
-            ? 'LONG'
-            : null)
-    : null;
-  const gates = struct
-    ? [
-        struct.direction,
-        struct.phase,
-        struct.strength,
-        struct.timeframe,
-        struct.zone,
-        struct.pattern123,
-      ]
-    : [];
+  const breadthPct = Math.round((state.marketBreadth50 ?? xs?.breadth50 ?? 0.5) * 100);
+  const btcMacro = state.btcMacroBias ?? 'NEUTRAL';
 
   const totalMaxPositions = state.riskConfig.maxOpenPositions * AUTO_STRATEGIES.length;
 
@@ -436,7 +422,7 @@ export function App() {
               </span>
             </div>
             <div className="brand-sub">
-              5 策略量化終端 · 1H 短線狙擊 / 4H SMC &amp; 1-2-3 / 1D 爆升 &amp; 動能 · 120 市場
+              v7 AI 快打終端 · 截面資金流 / 去Beta Alpha / 短線狙擊v2 / SMC快打v2 · 40 隻 24/7 Crypto
             </div>
           </div>
         </div>
@@ -517,9 +503,17 @@ export function App() {
           <div className="panel-header">
             <div className="panel-title">
               <Brain size={14} className="text-cyan" />
-              Multi-Agent 五策略協作中樞
+              Multi-Agent 四引擎 AI 協作中樞
             </div>
             <div className="panel-header-actions">
+              <span
+                className={`breadth-pill mono ${
+                  breadthPct >= 52 ? 'breadth-bull' : breadthPct <= 48 ? 'breadth-bear' : ''
+                }`}
+                title="40 隻高流動性 Crypto 中收高於 1H EMA50 嘅比例（≥52% 准做多，≤48% 准做空）"
+              >
+                BR50 {breadthPct}% · BTC {btcMacro}
+              </span>
               <button
                 type="button"
                 className="status-pill-btn mono"
@@ -677,7 +671,8 @@ export function App() {
                   <div className="indicator-pills mono">
                     <span className="pill">RSI {selectedMarket.rsi14}</span>
                     <span className="pill">Vol {selectedMarket.volumeRatio}x</span>
-                    <span className="pill">FVG {struct?.fvgCount ?? 0}</span>
+                    {xs && <span className="pill">β {xs.beta.toFixed(2)}</span>}
+                    {xs && <span className="pill">ER24 {xs.er24.toFixed(2)}</span>}
                     <span className={`signal-tag sig-${selectedMarket.signal}`}>
                       Score {selectedMarket.compositeScore >= 0 ? '+' : ''}
                       {selectedMarket.compositeScore}
@@ -685,24 +680,110 @@ export function App() {
                   </div>
                 </div>
 
-                {/* 2×2 Live Strategy Inspector Grid */}
-                {struct && surge && smc && (
+                {/* 2×2 Live v7 AI Strategy Inspector Grid */}
+                {smc && (
                   <div className="strategy-inspector-grid">
-                    {/* Card 1: 短線狙擊 1H */}
+                    {/* Card 1: AI 截面資金流 (XS_FLOW 1H) */}
+                    <div className={`checklist-box inspector-card ${xs?.flowReady ? 'card-ready-xsflow' : ''}`}>
+                      <div className="checklist-head">
+                        <span className="inspector-title">
+                          <Flame size={12} className="text-cyan" />
+                          <span>AI 截面資金流</span>
+                          <span className="tf-badge mono">1H</span>
+                          {xs?.flowSide ? (
+                            <span className={`side-badge side-${xs.flowSide}`}>{xs.flowSide}</span>
+                          ) : (
+                            <span className="side-badge side-NEUTRAL">L+S</span>
+                          )}
+                        </span>
+                        <span
+                          className={`mono ${xs?.flowReady ? 'text-green' : 'text-muted'}`}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: xs?.flowReady ? 700 : 400 }}
+                        >
+                          {xs ? `${xs.compZ >= 0 ? '+' : ''}${xs.compZ.toFixed(2)}σ` : '—'}
+                          {xs?.flowReady ? <Check size={11} /> : <Lock size={10} />}
+                        </span>
+                      </div>
+                      <div className="xs-metric-row mono">
+                        <div className="xs-chip">
+                          <span>廣度 BR50</span>
+                          <strong className={breadthPct >= 52 ? 'text-green' : breadthPct <= 48 ? 'text-short' : ''}>
+                            {breadthPct}%
+                          </strong>
+                        </div>
+                        <div className="xs-chip">
+                          <span>32h 資金流</span>
+                          <strong className={Math.abs(xs?.flowZ ?? 0) > 1.5 ? 'text-cyan' : ''}>
+                            {xs ? `${xs.flowZ >= 0 ? '+' : ''}${xs.flowZ.toFixed(1)}σ` : '—'}
+                          </strong>
+                        </div>
+                        <div className="xs-chip">
+                          <span>7D 相對強弱</span>
+                          <strong className={Math.abs(xs?.rsZ ?? 0) > 1.0 ? 'text-cyan' : ''}>
+                            {xs ? `${xs.rsZ >= 0 ? '+' : ''}${xs.rsZ.toFixed(1)}σ` : '—'}
+                          </strong>
+                        </div>
+                      </div>
+                      <div className="gate-detail" title={xs?.flowDetail ?? ''}>
+                        {xs?.flowDetail || '同步計算 40 隻幣 MAD Z-Score 資金流與 7D 相對強弱…'}
+                      </div>
+                    </div>
+
+                    {/* Card 2: Beta 中性 Alpha (XS_ALPHA 1H) */}
+                    <div className={`checklist-box inspector-card ${xs?.alphaReady ? 'card-ready-xsalpha' : ''}`}>
+                      <div className="checklist-head">
+                        <span className="inspector-title">
+                          <Brain size={12} className="text-purple" />
+                          <span>Beta 中性 Alpha</span>
+                          <span className="tf-badge mono">1H</span>
+                          {xs?.alphaSide ? (
+                            <span className={`side-badge side-${xs.alphaSide}`}>{xs.alphaSide}</span>
+                          ) : (
+                            <span className="side-badge side-NEUTRAL">L+S</span>
+                          )}
+                        </span>
+                        <span
+                          className={`mono ${xs?.alphaReady ? 'text-green' : 'text-muted'}`}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: xs?.alphaReady ? 700 : 400 }}
+                        >
+                          {xs ? `${xs.alphaZ >= 0 ? '+' : ''}${xs.alphaZ.toFixed(2)}σ` : '—'}
+                          {xs?.alphaReady ? <Check size={11} /> : <Lock size={10} />}
+                        </span>
+                      </div>
+                      <div className="xs-metric-row mono">
+                        <div className="xs-chip">
+                          <span>168h OLS β</span>
+                          <strong>{xs ? xs.beta.toFixed(2) : '—'}</strong>
+                        </div>
+                        <div className="xs-chip">
+                          <span>殘差 Alpha</span>
+                          <strong className={Math.abs(xs?.alphaZ ?? 0) >= 1.8 ? 'text-purple' : ''}>
+                            {xs ? `${xs.alphaZ >= 0 ? '+' : ''}${xs.alphaZ.toFixed(2)}σ` : '—'}
+                          </strong>
+                        </div>
+                        <div className="xs-chip">
+                          <span>效率 ER24</span>
+                          <strong className={(xs?.er24 ?? 0) >= 0.45 ? 'text-green' : ''}>
+                            {xs ? xs.er24.toFixed(2) : '—'}
+                          </strong>
+                        </div>
+                      </div>
+                      <div className="gate-detail" title={xs?.alphaDetail ?? ''}>
+                        {xs?.alphaDetail || '即時迴歸剔除 BTC Beta，捕捉 39 隻山寨幣獨立 Alpha…'}
+                      </div>
+                    </div>
+
+                    {/* Card 3: 短線狙擊 v2 (SCALP_1H) */}
                     <div className={`checklist-box inspector-card ${scalp?.ready ? 'card-ready-scalp' : ''}`}>
                       <div className="checklist-head">
                         <span className="inspector-title">
                           <Zap size={12} className="text-electric" />
-                          <span>短線狙擊</span>
+                          <span>短線狙擊 v2</span>
                           <span className="tf-badge mono">1H</span>
                           <span className="mono text-muted" style={{ fontSize: 10 }}>
                             {scalp?.passedCount ?? 0}/5
                           </span>
-                          {scalp?.side ? (
-                            <span className={`side-badge side-${scalp.side}`}>{scalp.side}</span>
-                          ) : (
-                            <span className="side-badge side-NEUTRAL">NEUTRAL</span>
-                          )}
+                          <span className="side-badge side-SHORT">SHORT</span>
                         </span>
                         <span className="inspector-right">
                           {scalp && Number.isFinite(scalp.atrPct) && (
@@ -733,30 +814,20 @@ export function App() {
                         ))}
                       </div>
                       <div className="gate-detail" title={scalp?.detail ?? ''}>
-                        {scalp?.detail || '等待 1H 短線訊號掃描…'}
+                        {scalp?.detail || '等待 BTC 1D 宏觀空頭＋1H EMA20/50 死叉訊號…'}
                       </div>
                     </div>
 
-                    {/* Card 2: SMC 聰明錢 4H */}
+                    {/* Card 4: SMC 快打 v2 (4H→1H) */}
                     <div className={`checklist-box inspector-card ${smc.ready ? 'card-ready' : ''}`}>
                       <div className="checklist-head">
                         <span className="inspector-title">
-                          <span>SMC 聰明錢</span>
-                          <span className="tf-badge mono">4H</span>
+                          <span>SMC 快打 v2</span>
+                          <span className="tf-badge mono">4H→1H</span>
                           <span className="mono text-muted" style={{ fontSize: 10 }}>
                             {smc.passedCount}/5
                           </span>
-                          <span
-                            className={`side-badge ${
-                              smc.bias === 'bullish'
-                                ? 'side-LONG'
-                                : smc.bias === 'bearish'
-                                  ? 'side-SHORT'
-                                  : 'side-NEUTRAL'
-                            }`}
-                          >
-                            {smc.bias === 'bullish' ? 'LONG' : smc.bias === 'bearish' ? 'SHORT' : 'NEUTRAL'}
-                          </span>
+                          <span className="side-badge side-SHORT">SHORT</span>
                         </span>
                         <span
                           className={`mono ${smc.ready ? 'text-green' : 'text-muted'}`}
@@ -785,89 +856,6 @@ export function App() {
                         {smc.detail}
                       </div>
                     </div>
-
-                    {/* Card 3: 1-2-3 結構 4H */}
-                    <div className={`checklist-box inspector-card ${struct.readyToEnter ? 'card-ready' : ''}`}>
-                      <div className="checklist-head">
-                        <span className="inspector-title">
-                          <span>1-2-3 結構</span>
-                          <span className="tf-badge mono">4H</span>
-                          <span className="mono text-muted" style={{ fontSize: 10 }}>
-                            {struct.passedCount}/6
-                          </span>
-                          {struct.side && (
-                            <span className={`side-badge side-${struct.side}`}>{struct.side}</span>
-                          )}
-                        </span>
-                        <span
-                          className={`mono ${struct.readyToEnter ? 'text-green' : 'text-muted'}`}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
-                        >
-                          {struct.readyToEnter ? (
-                            <>
-                              <Check size={11} /> 齊勾
-                            </>
-                          ) : (
-                            <>
-                              <Lock size={10} /> 未齊
-                            </>
-                          )}
-                        </span>
-                      </div>
-                      <div className="gates-grid">
-                        {gates.map((g) => (
-                          <div
-                            key={g.label}
-                            className={`gate-chip ${g.passed ? 'passed' : ''}`}
-                            title={g.detail}
-                          >
-                            {g.passed ? <Check size={10} /> : null}
-                            <span>{g.label.split(' ')[0]}</span>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="gate-detail" title={gates.find((g) => !g.passed)?.detail}>
-                        {gates.find((g) => !g.passed)?.detail ?? '6 關全過'}
-                      </div>
-                    </div>
-
-                    {/* Card 4: 爆升壓縮 1D */}
-                    <div className={`surge-box inspector-card ${surge.isSurging ? 'card-ready-surge' : ''}`}>
-                      <div className="checklist-head">
-                        <span className="inspector-title">
-                          <Flame
-                            size={12}
-                            className={
-                              surge.isSurging ? (surgeDir === 'SHORT' ? 'text-short' : 'text-amber') : 'text-muted'
-                            }
-                          />
-                          <span>爆升壓縮</span>
-                          <span className="tf-badge mono">1D</span>
-                          {surgeDir && (
-                            <span className={`side-badge side-${surgeDir}`}>
-                              {surgeDir === 'LONG' ? '▲ LONG' : '▼ SHORT'}
-                            </span>
-                          )}
-                        </span>
-                        <span
-                          className={`mono ${
-                            surge.isSurging ? (surgeDir === 'SHORT' ? 'text-short' : 'text-amber') : 'text-muted'
-                          }`}
-                          style={{ fontWeight: 700, fontSize: 11 }}
-                        >
-                          {surge.surgeScore}/100 {surge.isSurging ? (surgeDir === 'SHORT' ? '⚡ 跌破' : '🔥 突破') : ''}
-                        </span>
-                      </div>
-                      <div className="surge-meter-track">
-                        <div
-                          className={`surge-meter-fill ${surgeDir === 'SHORT' ? 'bear' : ''}`}
-                          style={{ width: `${Math.min(100, surge.surgeScore)}%` }}
-                        />
-                      </div>
-                      <div className="gate-detail" title={surge.reason}>
-                        {surge.reason}
-                      </div>
-                    </div>
                   </div>
                 )}
               </>
@@ -877,12 +865,10 @@ export function App() {
               candles={candles}
               positionSide={selectedPosition?.side}
               entryPrice={selectedPosition?.entryPrice}
-              stopLossPrice={selectedPosition?.stopLossPrice ?? struct?.point2Stop ?? undefined}
+              stopLossPrice={selectedPosition?.stopLossPrice ?? smc?.stop ?? undefined}
               stopKind={selectedPosition?.stopKind}
               trailActivatePrice={selectedPosition?.trailActivatePrice}
               takeProfitPrice={selectedPosition?.takeProfitPrice}
-              supportZoneLow={struct?.supportZoneLow}
-              supportZoneHigh={struct?.supportZoneHigh}
               breakevenLocked={selectedPosition?.breakevenLocked}
               smcZoneLow={smc?.zoneLow}
               smcZoneHigh={smc?.zoneHigh}
@@ -967,12 +953,12 @@ export function App() {
           <div className="panel-header">
             <div className="panel-title">
               <Radar size={14} className="text-cyan" />
-              {state.markets.length} 市場實時掃描器（短炒 ＋ SMC ＋ 結構 ＋ 爆升）
+              {state.markets.length} 隻 24/7 AI 實時掃描器（資金流 Z ＋ Alpha Z ＋ 短線 ＋ SMC）
             </div>
             <div className="panel-header-actions">
               <input
                 type="text"
-                placeholder="搜尋標的..."
+                placeholder="搜尋幣種..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="scanner-search"
@@ -985,16 +971,16 @@ export function App() {
                   全部 ({state.markets.length})
                 </button>
                 <button
-                  className={`tab-btn ${marketFilter === 'stock' ? 'active' : ''}`}
-                  onClick={() => setMarketFilter('stock')}
+                  className={`tab-btn ${marketFilter === 'signals' ? 'active' : ''}`}
+                  onClick={() => setMarketFilter('signals')}
                 >
-                  美股 / ETF
+                  已觸發
                 </button>
                 <button
-                  className={`tab-btn ${marketFilter === 'crypto' ? 'active' : ''}`}
-                  onClick={() => setMarketFilter('crypto')}
+                  className={`tab-btn ${marketFilter === 'outliers' ? 'active' : ''}`}
+                  onClick={() => setMarketFilter('outliers')}
                 >
-                  Crypto 24/7
+                  高 Z 異動
                 </button>
               </div>
             </div>
@@ -1007,10 +993,10 @@ export function App() {
                   <th>最新價</th>
                   <th>24h</th>
                   <th>走勢</th>
-                  <th title="1H 短線狙擊通過關卡數">短炒</th>
-                  <th>SMC</th>
-                  <th>結構</th>
-                  <th>爆升</th>
+                  <th title="AI 截面資金流 + 7D 相對強弱綜合 Z-Score（≥±2.6σ 觸發）">資金流 Z</th>
+                  <th title="168h OLS 去 Beta 殘差 Alpha Z-Score（≥±1.8σ 觸發）">Alpha Z</th>
+                  <th title="1H 短線狙擊 v2 通過關卡數">短線</th>
+                  <th title="4H→1H SMC 快打 v2 通過關卡數">SMC</th>
                   <th>觸發策略</th>
                 </tr>
               </thead>
@@ -1043,6 +1029,36 @@ export function App() {
                     </td>
                     <td
                       className={
+                        m.xs?.flowReady
+                          ? m.xs.flowSide === 'LONG'
+                            ? 'text-green'
+                            : 'text-short'
+                          : Math.abs(m.xs?.compZ ?? 0) >= 1.8
+                            ? 'text-cyan'
+                            : 'text-muted'
+                      }
+                      style={{ fontWeight: Math.abs(m.xs?.compZ ?? 0) >= 1.8 ? 700 : 400 }}
+                      title={m.xs?.flowDetail ?? ''}
+                    >
+                      {m.xs ? `${m.xs.compZ >= 0 ? '+' : ''}${m.xs.compZ.toFixed(1)}σ` : '—'}
+                    </td>
+                    <td
+                      className={
+                        m.xs?.alphaReady
+                          ? m.xs.alphaSide === 'LONG'
+                            ? 'text-green'
+                            : 'text-short'
+                          : Math.abs(m.xs?.alphaZ ?? 0) >= 1.4
+                            ? 'text-purple'
+                            : 'text-muted'
+                      }
+                      style={{ fontWeight: Math.abs(m.xs?.alphaZ ?? 0) >= 1.4 ? 700 : 400 }}
+                      title={m.xs?.alphaDetail ?? ''}
+                    >
+                      {m.xs ? `${m.xs.alphaZ >= 0 ? '+' : ''}${m.xs.alphaZ.toFixed(1)}σ` : '—'}
+                    </td>
+                    <td
+                      className={
                         m.scalp?.ready
                           ? 'text-electric'
                           : (m.scalp?.passedCount ?? 0) >= 4
@@ -1056,13 +1072,6 @@ export function App() {
                     </td>
                     <td className={(m.smc?.passedCount ?? 0) >= 4 ? 'text-green' : 'text-muted'}>
                       {m.smc?.passedCount ?? 0}/5
-                    </td>
-                    <td className={(m.structure?.passedCount ?? 0) >= 5 ? 'text-green' : 'text-muted'}>
-                      {m.structure?.passedCount ?? 0}/6
-                    </td>
-                    <td className={m.surge?.isSurging ? 'text-amber' : 'text-muted'}>
-                      {m.surge?.surgeScore ?? 0}
-                      {m.surge?.isSurging ? '⚡' : ''}
                     </td>
                     <td>
                       {(m.activeSignals ?? []).length === 0 ? (
@@ -1134,7 +1143,7 @@ export function App() {
               filteredPositions.length === 0 ? (
                 <div className="text-muted" style={{ padding: 20, lineHeight: 1.6 }}>
                   {state.positions.length === 0
-                    ? `暫時未有持倉。${AUTO_STRATEGIES.length} 個策略會於已收線 1H／4H／1D K 棒雙向掃描 ${state.markets.length} 個市場，只要訊號齊勾就會入場（每筆冒 ${(state.riskConfig.riskPerTradePct * 100).toFixed(1)}% 風險，並以 ATR 移動止盈追蹤套現）。`
+                    ? `暫時未有持倉。${AUTO_STRATEGIES.length} 個 AI 引擎會於每小時收線同步分析 ${state.markets.length} 隻 24/7 Crypto（跨幣資金流 Z-Score、OLS 去 Beta Alpha、短線狙擊 v2 與 SMC 快打 v2），每筆冒 ${(state.riskConfig.riskPerTradePct * 100).toFixed(1)}% 風險，平均持倉 14–23 小時。`
                     : '此策略目前沒有進行中持倉。'}
                 </div>
               ) : (
@@ -1165,6 +1174,11 @@ export function App() {
                             </span>
                             {p.breakevenLocked && (
                               <span className="be-badge">已套現 50% · 保本</span>
+                            )}
+                            {p.maxHoldHours && (
+                              <span className="pill mono" style={{ padding: '1px 5px', fontSize: 9.5 }}>
+                                {p.maxHoldHours}h限時
+                              </span>
                             )}
                           </div>
                           <div

@@ -28,20 +28,22 @@ import {
 } from './alerts.js';
 import { runBacktest } from './backtest.js';
 import { createBroker } from './broker.js';
+import { evaluateCrossSectionalLive } from './crossSectional.js';
 import { fetchAllMarkets, getCachedCandles } from './marketFeed.js';
 import { fetchLiveNews } from './newsFeed.js';
+import { formatPrice, quantityDecimals, roundPrice } from './priceFormat.js';
+import { analyzeScalp1h, btcMacroRegime } from './scalp.js';
 import { isCloudStorageEnabled, loadStateAsync, loadStateSync, saveStateAsync, saveStateSync } from './storage.js';
 import {
-  STRATEGY_TIMEFRAME,
   evaluateStrategy,
-  momentumExit,
+  newsShockExit,
   stepExit,
   type EntrySignal,
   type StrategyContext,
 } from './strategies.js';
 import { WATCHLIST } from './watchlist.js';
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 7;
 const BACKTEST_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const RETENTION_7D_SEC = 7 * 24 * 60 * 60;
 const RETENTION_7D_MS = RETENTION_7D_SEC * 1000;
@@ -54,30 +56,28 @@ export function isStrategyQualified(r: StrategyBacktestStats): boolean {
 }
 
 const ENTRY_REASON: Record<AutoStrategy, TradeExecution['reason']> = {
+  XS_FLOW: 'XS_FLOW_ENTRY',
+  XS_ALPHA: 'XS_ALPHA_ENTRY',
   SCALP_1H: 'SCALP_1H_ENTRY',
   SMC: 'SMC_ENTRY',
-  STRUCTURE_123: 'STRUCTURE_123',
-  SURGE_SCALP: 'SURGE_BREAKOUT',
-  NEWS_CATALYST: 'SIGNAL_ENTRY',
 };
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
   initialCapital: 50000,
-  capitalPerStrategy: 10000,
+  capitalPerStrategy: 12500,
+  enableXsFlowEngine: true,
+  enableXsAlphaEngine: true,
   enableScalpEngine: true,
   enableSmcEngine: true,
-  enableStructureEngine: true,
-  enableSurgeEngine: true,
-  enableMomentumEngine: true,
-  autoDisableLosers: true, // only genuinely profitable (overall + OOS) strategies trade live in paper mode
+  autoDisableLosers: true,
   requireUptrendRegime: true,
-  riskPerTradePct: 0.005,
+  riskPerTradePct: 0.01,
   maxPositionPct: 0.25,
   surgePositionPct: 0.1,
   maxOpenPositions: 8,
   maxStrategiesPerSymbol: 3,
-  maxCryptoPositionsPerStrategy: 4,
-  maxSameDirectionPerStrategy: 6,
+  maxCryptoPositionsPerStrategy: 8,
+  maxSameDirectionPerStrategy: 8,
   notificationsEnabled: true,
   notifyOnEntry: true,
   notifyOnExit: true,
@@ -91,7 +91,7 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   dailyLossLimitPct: 0.05,
   minCompositeScore: 28,
   minSurgeScore: 62,
-  cooldownMinutes: 6,
+  cooldownMinutes: 60,
   scanIntervalSeconds: 15,
   slippageBps: 5,
   feeBps: 10,
@@ -162,16 +162,14 @@ function createInitialAlertStatus(prev?: Partial<AlertStatus>): AlertStatus {
 
 function strategyEnabled(cfg: RiskConfig, s: AutoStrategy): boolean {
   switch (s) {
+    case 'XS_FLOW':
+      return cfg.enableXsFlowEngine;
+    case 'XS_ALPHA':
+      return cfg.enableXsAlphaEngine;
     case 'SCALP_1H':
       return cfg.enableScalpEngine;
     case 'SMC':
       return cfg.enableSmcEngine;
-    case 'STRUCTURE_123':
-      return cfg.enableStructureEngine;
-    case 'SURGE_SCALP':
-      return cfg.enableSurgeEngine;
-    case 'NEWS_CATALYST':
-      return cfg.enableMomentumEngine;
   }
 }
 
@@ -212,11 +210,11 @@ function createInitialAgents(): DeskState['agents'] {
     updatedAt: ts,
   });
   return {
-    scanner: mk('scanner', 'Market Scanner', `Awaiting 1D/4H/1H sweep (${WATCHLIST.length} markets)`, '0 symbols'),
-    news: mk('news', 'News Catalyst', 'Ready to parse live feeds', '0 headlines'),
-    brain: mk('brain', 'Strategy Arena', '5 策略並行：短線狙擊 / SMC / 1-2-3 / 爆升 / 動能', '0 setups'),
-    risk: mk('risk', 'Risk Guard', '每筆冒 0.5% 風險 · 輸錢策略自動暫停', '-5.0% daily cap', 'active'),
-    executor: mk('executor', 'Order Executor', 'Paper broker connected', '0 fills'),
+    scanner: mk('scanner', 'Market Scanner', `Awaiting 24/7 1H/4H/1D sweep (${WATCHLIST.length} crypto)`, '0 symbols'),
+    news: mk('news', 'News Catalyst', 'Ready to parse live crypto & macro feeds', '0 headlines'),
+    brain: mk('brain', 'AI Strategy Arena', '4 引擎快打：截面資金流 / 去Beta Alpha / 短線狙擊v2 / SMC快打v2', '0 setups'),
+    risk: mk('risk', 'Risk Guard', '每筆冒 1.0% 風險 · 36h限時＋AI新聞否決＋不達標自動暫停', '-5.0% daily cap', 'active'),
+    executor: mk('executor', 'Order Executor', 'Paper broker connected (動態高精度撮合)', '0 fills'),
   };
 }
 
@@ -438,7 +436,7 @@ export class TradingEngine {
     const sanitized: Partial<RiskConfig> = { ...patch };
     const maxOpen = clampInt(patch.maxOpenPositions, 1, 20);
     if (maxOpen !== undefined) sanitized.maxOpenPositions = maxOpen;
-    const maxStratPerSym = clampInt(patch.maxStrategiesPerSymbol, 1, 5);
+    const maxStratPerSym = clampInt(patch.maxStrategiesPerSymbol, 1, 4);
     if (maxStratPerSym !== undefined) sanitized.maxStrategiesPerSymbol = maxStratPerSym;
     const maxCrypto = clampInt(patch.maxCryptoPositionsPerStrategy, 1, 20);
     if (maxCrypto !== undefined) sanitized.maxCryptoPositionsPerStrategy = maxCrypto;
@@ -583,7 +581,7 @@ export class TradingEngine {
       let reason: string | undefined;
 
       if (cfg.autoDisableLosers) {
-        const r = bt?.results[s];
+        const r = bt?.portfolioResults?.[s] ?? bt?.results[s];
         if (r && !isStrategyQualified(r)) {
           paused = true;
           if (r.trades < 15) {
@@ -709,7 +707,7 @@ export class TradingEngine {
     const notional = Math.min(riskAmount / stopPct, book.equity * cfg.maxPositionPct, book.cash * 0.98);
     if (notional < 25) return false;
 
-    const decimals = market.assetClass === 'crypto' ? 6 : 4;
+    const decimals = quantityDecimals(price, market.assetClass);
     const quantity = Number((notional / price).toFixed(decimals));
     if (quantity <= 0) return false;
 
@@ -718,11 +716,12 @@ export class TradingEngine {
       { symbol: market.symbol, assetClass: market.assetClass, action, quantity, referencePrice: price },
       cfg
     );
+    if (!(fill.fillPrice > 0) || !(fill.notional >= 25)) return false;
     const totalCost = Number((fill.notional + fill.fee).toFixed(2));
     if (totalCost > book.cash) return false;
     book.cash = Number((book.cash - totalCost).toFixed(2));
 
-    const initialStopPrice = Number(signal.stop.toFixed(6));
+    const initialStopPrice = roundPrice(signal.stop);
     const initialRiskUsd = Number((Math.abs(fill.fillPrice - signal.stop) * fill.quantity).toFixed(2));
 
     const position: Position = {
@@ -745,12 +744,13 @@ export class TradingEngine {
       stopLossPrice: initialStopPrice,
       initialStopPrice,
       initialRiskUsd,
-      takeProfitPrice: Number(signal.target.toFixed(6)),
-      partialAt: signal.partialAt !== null ? Number(signal.partialAt.toFixed(6)) : null,
+      takeProfitPrice: roundPrice(signal.target),
+      partialAt: signal.partialAt !== null ? roundPrice(signal.partialAt) : null,
       trailPct: signal.trailPct,
-      trailDist: signal.trailDist != null ? Number(signal.trailDist.toFixed(6)) : null,
+      trailDist: signal.trailDist != null ? roundPrice(signal.trailDist) : null,
       trailActivatePrice:
-        signal.trailActivatePrice != null ? Number(signal.trailActivatePrice.toFixed(6)) : null,
+        signal.trailActivatePrice != null ? roundPrice(signal.trailActivatePrice) : null,
+      maxHoldHours: signal.maxHoldHours ?? null,
       stopKind: 'initial',
       partialTaken: false,
       breakevenLocked: false,
@@ -779,15 +779,16 @@ export class TradingEngine {
       thesis: signal.thesis,
       brokerMode: fill.brokerMode,
     });
-    this.setAgent('executor', 'active', `${action} ${market.symbol} [${book.label}] @ $${fill.fillPrice}`, `${this.state.trades.length} fills`);
+    this.setAgent('executor', 'active', `${action} ${market.symbol} [${book.label}] @ $${formatPrice(fill.fillPrice)}`, `${this.state.trades.length} fills`);
     const trailNote =
       position.trailActivatePrice != null
-        ? ` | Trail啟動 $${position.trailActivatePrice.toFixed(2)}`
-        : ` | TP $${position.takeProfitPrice}`;
+        ? ` | Trail啟動 $${formatPrice(position.trailActivatePrice)}`
+        : ` | TP $${formatPrice(position.takeProfitPrice)}`;
+    const holdNote = position.maxHoldHours ? ` | 限時 ${position.maxHoldHours}h` : '';
     this.addLog(
       'executor',
       'trade',
-      `[${book.label}] ${action} ${market.symbol} $${fill.notional.toFixed(0)} @ $${fill.fillPrice} | SL $${position.stopLossPrice}${trailNote} — ${signal.thesis}`,
+      `[${book.label}] ${action} ${market.symbol} $${fill.notional.toFixed(0)} @ $${formatPrice(fill.fillPrice)} | SL $${formatPrice(position.stopLossPrice)}${trailNote}${holdNote} — ${signal.thesis}`,
       market.symbol
     );
     if (cfg.notificationsEnabled !== false && cfg.notifyOnEntry !== false) {
@@ -805,7 +806,7 @@ export class TradingEngine {
     reason: TradeExecution['reason'],
     thesis: string
   ): Promise<boolean> {
-    const decimals = pos.assetClass === 'crypto' ? 6 : 4;
+    const decimals = quantityDecimals(price, pos.assetClass);
     const full = fraction >= 1;
     const qty = full ? pos.quantity : Number((pos.quantity * fraction).toFixed(decimals));
     if (qty <= 0) return false;
@@ -1025,7 +1026,7 @@ export class TradingEngine {
       }
 
       // 1. Markets
-      this.setAgent('scanner', 'scanning', `Scanning 1D / 4H / 1H across ${WATCHLIST.length} markets`, `${this.state.markets.length} symbols`);
+      this.setAgent('scanner', 'scanning', `Scanning 24/7 1H / 4H / 1D across ${WATCHLIST.length} crypto`, `${this.state.markets.length} symbols`);
       const markets = await fetchAllMarkets(cfg.minSurgeScore);
       if (markets.length === 0) {
         this.setAgent('scanner', 'error', 'Market feed temporarily unreachable', '0 symbols');
@@ -1033,11 +1034,14 @@ export class TradingEngine {
         this.emit();
         return this.state;
       }
-      const openStocks = markets.some((m) => m.assetClass === 'stock' && m.marketOpen);
+      const btcClosed1d = this.stripUnclosed(getCachedCandles('BTC-USD').c1d, 86400);
+      const btcMacro = btcMacroRegime(btcClosed1d);
+      this.state.btcMacroBias = btcMacro;
+      const btcMacroLabel = btcMacro === 'BULL' ? '多頭' : btcMacro === 'BEAR' ? '空頭' : '震盪';
       this.setAgent(
         'scanner',
         'active',
-        `${markets.length} 個市場掃描完成 · 美股${openStocks ? '開市中' : '休市（只交易 Crypto）'}`,
+        `${markets.length} 隻 24/7 幣種掃描完成 · BTC 1D ${btcMacroLabel}`,
         `${markets.length} active`
       );
 
@@ -1113,11 +1117,26 @@ export class TradingEngine {
           closed = await this.closePortion(pos, ev.price, ev.fraction, ev.kind, thesis);
           if (closed) break;
         }
-        if (!closed && pos.strategy === 'NEWS_CATALYST') {
-          const ctx = this.buildContext(m);
-          if (ctx && momentumExit(ctx, pos.side)) {
-            await this.closePortion(pos, m.price, 1, 'SIGNAL_EXIT', '動能反轉，主動離場');
+        if (!closed && pos.maxHoldHours && pos.maxHoldHours > 0) {
+          const openedMs = new Date(pos.openedAt).getTime();
+          if (Number.isFinite(openedMs) && Date.now() - openedMs >= pos.maxHoldHours * 3600_000) {
+            closed = await this.closePortion(
+              pos,
+              m.price,
+              1,
+              'TIME_EXIT',
+              `到達 ${pos.maxHoldHours}h 限時平倉，釋放資金週轉`
+            );
           }
+        }
+        if (!closed && newsShockExit(m.newsScore, pos.side)) {
+          await this.closePortion(
+            pos,
+            m.price,
+            1,
+            'SIGNAL_EXIT',
+            `突發重大反向新聞衝擊（News ${m.newsScore >= 0 ? '+' : ''}${m.newsScore}），主動離場避險`
+          );
         }
       }
       this.recompute(marketMap);
@@ -1152,13 +1171,12 @@ export class TradingEngine {
         `-${dailyLimitPct.toFixed(1)}% daily cap`
       );
 
-      // 6. Entries — every strategy evaluates every market independently
+      // 6. Entries — 2 Cross-Sectional AI Engines (40-coin matrix) + 2 Amplified Fast Engines
       const signalCount: Record<AutoStrategy, number> = {
+        XS_FLOW: 0,
+        XS_ALPHA: 0,
         SCALP_1H: 0,
         SMC: 0,
-        STRUCTURE_123: 0,
-        SURGE_SCALP: 0,
-        NEWS_CATALYST: 0,
       };
       const plans: Array<{
         market: MarketSnapshot;
@@ -1168,37 +1186,89 @@ export class TradingEngine {
       }> = [];
 
       const nowMs = Date.now();
+      const btcBearConfirmed = btcMacro === 'BEAR';
+
+      // 6a. Evaluate Cross-Sectional AI Matrix across strictly CLOSED 1H candles of all 40 coins
+      const closed1hSeries = markets.map((m) => ({
+        symbol: m.symbol,
+        c1h: this.stripUnclosed(getCachedCandles(m.symbol).c1h, 3600),
+      }));
+      const xsLive = evaluateCrossSectionalLive(closed1hSeries);
+      if (xsLive) {
+        this.state.marketBreadth50 = Number(xsLive.breadth50.toFixed(3));
+        for (const m of markets) {
+          m.xs = xsLive.snapshots.get(m.symbol);
+        }
+      }
+
+      const xsSignalsBySym = new Map<string, Array<{ signal: EntrySignal; score: number }>>();
+      if (xsLive) {
+        for (const item of xsLive.signals) {
+          const arr = xsSignalsBySym.get(item.symbol) ?? [];
+          arr.push({ signal: item.signal, score: item.score });
+          xsSignalsBySym.set(item.symbol, arr);
+        }
+      }
+
       for (const m of markets) {
         m.activeSignals = [];
-        // Strict closed-bar evaluation (exact parity with backtest — no mid-candle fakeouts!)
         const ctx = this.buildContext(m, true);
-        if (!ctx) continue;
+        // Refresh scalp UI diagnostic with real BTC macro state
+        if (ctx) {
+          m.scalp = analyzeScalp1h(ctx.c1h, ctx.c1d, m.price, btcMacro);
+        }
+
         let longSigCount = 0;
         let shortSigCount = 0;
-        for (const s of AUTO_STRATEGIES) {
-          const tf = STRATEGY_TIMEFRAME[s];
-          const primaryClosed = tf === '1d' ? ctx.c1d : tf === '4h' ? ctx.c4h : ctx.c1h;
-          const lastClosed = primaryClosed[primaryClosed.length - 1];
-          const closedClose = lastClosed?.close;
-          const signalBarTime = lastClosed?.time ?? 0;
-          const evalCtx = closedClose ? { ...ctx, price: closedClose } : ctx;
-          const sig = evaluateStrategy(s, evalCtx);
-          if (!sig) continue;
+
+        // Enqueue XS_FLOW & XS_ALPHA signals for this symbol
+        const xsForSym = xsSignalsBySym.get(m.symbol) ?? [];
+        for (const { signal: sig, score } of xsForSym) {
+          const s = sig.strategy;
           m.activeSignals.push(s);
           if (sig.side === 'LONG') longSigCount += 1;
           else shortSigCount += 1;
           signalCount[s] += 1;
           const book = this.state.books[s];
-          if (!book.enabled || book.autoPaused) continue;
-          if (!m.marketOpen) continue;
-          // Breaking opposing news veto (bearish news vetoes LONG, bullish news vetoes SHORT)
+          if (!book.enabled || book.autoPaused || !m.marketOpen) continue;
           if (sig.side === 'LONG' && m.newsScore <= -25) continue;
           if (sig.side === 'SHORT' && m.newsScore >= 25) continue;
           if (this.state.positions.some((p) => p.strategy === s && p.symbol === m.symbol)) continue;
           const key = `${s}:${m.symbol}`;
-          if (signalBarTime > 0 && this.state.lastEntryBar?.[key] === signalBarTime) continue;
+          const barTime = xsLive?.signalBarTime ?? 0;
+          if (barTime > 0 && this.state.lastEntryBar?.[key] === barTime) continue;
           if (nowMs < (this.state.cooldownUntilMap?.[key] ?? 0)) continue;
-          plans.push({ market: m, signal: sig, signalBarTime, priorityScore: 0 });
+          plans.push({ market: m, signal: sig, signalBarTime: barTime, priorityScore: score * 15 });
+        }
+
+        // Evaluate SCALP_1H v2 & SMC v2 on strictly closed bars
+        if (ctx) {
+          for (const s of ['SCALP_1H', 'SMC'] as const) {
+            const primaryClosed = s === 'SMC' ? ctx.c4h : ctx.c1h;
+            const lastClosed = primaryClosed[primaryClosed.length - 1];
+            const closedClose = s === 'SMC' ? ctx.c1h[ctx.c1h.length - 1]?.close ?? lastClosed?.close : lastClosed?.close;
+            const signalBarTime = lastClosed?.time ?? 0;
+            const evalCtx: StrategyContext = {
+              ...ctx,
+              price: closedClose ?? ctx.price,
+              btcBearConfirmed,
+            };
+            const sig = evaluateStrategy(s, evalCtx);
+            if (!sig) continue;
+            m.activeSignals.push(s);
+            if (sig.side === 'LONG') longSigCount += 1;
+            else shortSigCount += 1;
+            signalCount[s] += 1;
+            const book = this.state.books[s];
+            if (!book.enabled || book.autoPaused || !m.marketOpen) continue;
+            if (sig.side === 'LONG' && m.newsScore <= -25) continue;
+            if (sig.side === 'SHORT' && m.newsScore >= 25) continue;
+            if (this.state.positions.some((p) => p.strategy === s && p.symbol === m.symbol)) continue;
+            const key = `${s}:${m.symbol}`;
+            if (signalBarTime > 0 && this.state.lastEntryBar?.[key] === signalBarTime) continue;
+            if (nowMs < (this.state.cooldownUntilMap?.[key] ?? 0)) continue;
+            plans.push({ market: m, signal: sig, signalBarTime, priorityScore: 0 });
+          }
         }
 
         if (longSigCount > 0 && longSigCount >= shortSigCount) m.signal = 'STRONG_BUY';
@@ -1209,34 +1279,41 @@ export class TradingEngine {
         else m.signal = 'NEUTRAL';
       }
 
-      // Compute signal quality priorityScore using volumeRatio, aligned newsScore, momentum, and multi-strategy confluence
+      // Compute signal quality priorityScore combining AI Z-score, volumeRatio, aligned newsScore, momentum, and confluence
       for (const plan of plans) {
         const m = plan.market;
-        const volComponent = Math.min(3, Math.max(0, Number.isFinite(m.volumeRatio) ? m.volumeRatio : 1)) * 12;
+        const volComponent = Math.min(3, Math.max(0, Number.isFinite(m.volumeRatio) ? m.volumeRatio : 1)) * 10;
         const alignedNews = plan.signal.side === 'LONG' ? m.newsScore : -m.newsScore;
         const newsComponent = alignedNews * 0.35;
-        const momentumComponent = Math.abs(m.momentumScore) * 0.3;
+        const momentumComponent = Math.abs(m.momentumScore) * 0.25;
         const confluenceComponent = m.activeSignals.length * 15;
         plan.priorityScore = Number(
-          (volComponent + newsComponent + momentumComponent + confluenceComponent).toFixed(2)
+          (plan.priorityScore + volComponent + newsComponent + momentumComponent + confluenceComponent).toFixed(2)
         );
       }
       plans.sort((a, b) => b.priorityScore - a.priorityScore);
 
-      markets.sort((a, b) => b.activeSignals.length * 40 + b.compositeScore - (a.activeSignals.length * 40 + a.compositeScore));
+      markets.sort(
+        (a, b) =>
+          b.activeSignals.length * 40 +
+          Math.abs(b.xs?.compZ ?? 0) * 6 +
+          b.compositeScore -
+          (a.activeSignals.length * 40 + Math.abs(a.xs?.compZ ?? 0) * 6 + a.compositeScore)
+      );
       this.state.markets = markets;
 
+      const brPct = Math.round((this.state.marketBreadth50 ?? 0.5) * 100);
       this.setAgent(
         'brain',
         'active',
-        `訊號：短線 ${signalCount.SCALP_1H} · SMC ${signalCount.SMC} · 1-2-3 ${signalCount.STRUCTURE_123} · 爆升 ${signalCount.SURGE_SCALP} · 動能 ${signalCount.NEWS_CATALYST}`,
+        `廣度 ${brPct}% · 資金流 ${signalCount.XS_FLOW} · Alpha ${signalCount.XS_ALPHA} · 短線 ${signalCount.SCALP_1H} · SMC ${signalCount.SMC}`,
         `${plans.length} 可執行`
       );
 
       if (this.state.running && !this.state.circuitBreakerTripped) {
         const maxStratPerSym = cfg.maxStrategiesPerSymbol ?? 3;
-        const maxCryptoPerStrat = cfg.maxCryptoPositionsPerStrategy ?? 4;
-        const maxSameDirPerStrat = cfg.maxSameDirectionPerStrategy ?? 6;
+        const maxCryptoPerStrat = cfg.maxCryptoPositionsPerStrategy ?? cfg.maxOpenPositions;
+        const maxSameDirPerStrat = cfg.maxSameDirectionPerStrategy ?? cfg.maxOpenPositions;
         let skippedSameSymbol = 0;
         let skippedCryptoCap = 0;
         let skippedDirCap = 0;

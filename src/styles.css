@@ -866,34 +866,28 @@ body {
   color: #e0f2fe;
 }
 
-.filter-chip.active.filter-chip-SCALP_1H {
-  background: linear-gradient(135deg, rgba(6, 182, 212, 0.24), rgba(245, 158, 11, 0.16));
+.filter-chip.active.filter-chip-XS_FLOW {
+  background: rgba(6, 182, 212, 0.22);
   border-color: rgba(34, 211, 238, 0.55);
   color: #67e8f9;
+}
+
+.filter-chip.active.filter-chip-XS_ALPHA {
+  background: rgba(167, 139, 250, 0.22);
+  border-color: rgba(167, 139, 250, 0.55);
+  color: #ddd6fe;
+}
+
+.filter-chip.active.filter-chip-SCALP_1H {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.52);
+  color: #fde68a;
 }
 
 .filter-chip.active.filter-chip-SMC {
   background: rgba(244, 114, 182, 0.18);
   border-color: rgba(244, 114, 182, 0.48);
   color: #fbcfe8;
-}
-
-.filter-chip.active.filter-chip-STRUCTURE_123 {
-  background: rgba(96, 165, 250, 0.18);
-  border-color: rgba(96, 165, 250, 0.48);
-  color: #bfdbfe;
-}
-
-.filter-chip.active.filter-chip-SURGE_SCALP {
-  background: rgba(245, 158, 11, 0.2);
-  border-color: rgba(245, 158, 11, 0.5);
-  color: #fde68a;
-}
-
-.filter-chip.active.filter-chip-NEWS_CATALYST {
-  background: rgba(167, 139, 250, 0.2);
-  border-color: rgba(167, 139, 250, 0.5);
-  color: #ddd6fe;
 }
 
 .filter-chip-count {
@@ -1536,35 +1530,30 @@ tr.selected-row {
   border: 1px solid transparent;
 }
 
-.strat-SCALP_1H {
-  background: linear-gradient(135deg, rgba(6, 182, 212, 0.22), rgba(245, 158, 11, 0.16));
-  border-color: rgba(34, 211, 238, 0.5);
+.strat-XS_FLOW {
+  background: linear-gradient(135deg, rgba(6, 182, 212, 0.22), rgba(16, 185, 129, 0.16));
+  border-color: rgba(34, 211, 238, 0.48);
   color: #22d3ee;
   box-shadow: 0 0 10px rgba(34, 211, 238, 0.12);
 }
 
-.strat-SMC {
-  background: rgba(244, 114, 182, 0.16);
-  border-color: rgba(244, 114, 182, 0.34);
-  color: #f9a8d4;
+.strat-XS_ALPHA {
+  background: linear-gradient(135deg, rgba(167, 139, 250, 0.22), rgba(99, 102, 241, 0.16));
+  border-color: rgba(167, 139, 250, 0.48);
+  color: #c4b5fd;
+  box-shadow: 0 0 10px rgba(167, 139, 250, 0.12);
 }
 
-.strat-STRUCTURE_123 {
-  background: rgba(96, 165, 250, 0.16);
-  border-color: rgba(96, 165, 250, 0.34);
-  color: #93c5fd;
-}
-
-.strat-SURGE_SCALP {
+.strat-SCALP_1H {
   background: rgba(245, 158, 11, 0.18);
-  border-color: rgba(245, 158, 11, 0.36);
+  border-color: rgba(245, 158, 11, 0.42);
   color: #fcd34d;
 }
 
-.strat-NEWS_CATALYST {
-  background: rgba(167, 139, 250, 0.18);
-  border-color: rgba(167, 139, 250, 0.36);
-  color: #c4b5fd;
+.strat-SMC {
+  background: rgba(244, 114, 182, 0.16);
+  border-color: rgba(244, 114, 182, 0.36);
+  color: #f9a8d4;
 }
 
 .strat-MANUAL {
@@ -1579,21 +1568,77 @@ tr.selected-row {
   border-radius: 50%;
   flex-shrink: 0;
 }
-.strat-dot-SCALP_1H {
+.strat-dot-XS_FLOW {
   background: #22d3ee;
   box-shadow: 0 0 6px rgba(34, 211, 238, 0.7);
+}
+.strat-dot-XS_ALPHA {
+  background: #a78bfa;
+  box-shadow: 0 0 6px rgba(167, 139, 250, 0.7);
+}
+.strat-dot-SCALP_1H {
+  background: #f59e0b;
 }
 .strat-dot-SMC {
   background: #f472b6;
 }
-.strat-dot-STRUCTURE_123 {
-  background: #60a5fa;
+
+.text-purple {
+  color: #c4b5fd;
 }
-.strat-dot-SURGE_SCALP {
-  background: #f59e0b;
+
+.breadth-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #cbd5e1;
 }
-.strat-dot-NEWS_CATALYST {
-  background: #a78bfa;
+.breadth-pill.breadth-bull {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.38);
+  color: #6ee7b7;
+}
+.breadth-pill.breadth-bear {
+  background: rgba(244, 63, 94, 0.14);
+  border-color: rgba(244, 63, 94, 0.38);
+  color: #fda4af;
+}
+
+.xs-metric-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 6px 0 4px;
+}
+.xs-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+.xs-chip strong {
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.inspector-card.card-ready-xsflow {
+  border-color: rgba(34, 211, 238, 0.55);
+  box-shadow: inset 0 0 18px rgba(34, 211, 238, 0.08);
+}
+.inspector-card.card-ready-xsalpha {
+  border-color: rgba(167, 139, 250, 0.55);
+  box-shadow: inset 0 0 18px rgba(167, 139, 250, 0.08);
 }
 
 .toggle-pill {

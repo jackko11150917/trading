@@ -2,22 +2,21 @@ export type AssetClass = 'stock' | 'crypto';
 export type BrokerMode = 'paper' | 'live_alpaca' | 'live_binance';
 export type AgentRole = 'scanner' | 'news' | 'brain' | 'risk' | 'executor';
 export type AgentStatus = 'idle' | 'scanning' | 'active' | 'blocked' | 'error';
-export type StrategyTag = 'SCALP_1H' | 'SMC' | 'STRUCTURE_123' | 'SURGE_SCALP' | 'NEWS_CATALYST' | 'MANUAL';
-export type AutoStrategy = 'SCALP_1H' | 'SMC' | 'STRUCTURE_123' | 'SURGE_SCALP' | 'NEWS_CATALYST';
+export type StrategyTag = 'XS_FLOW' | 'XS_ALPHA' | 'SCALP_1H' | 'SMC' | 'MANUAL';
+export type AutoStrategy = 'XS_FLOW' | 'XS_ALPHA' | 'SCALP_1H' | 'SMC';
 export type PositionSide = 'LONG' | 'SHORT';
 export type TradeAction = 'BUY' | 'SELL' | 'SHORT' | 'COVER';
 export type StrategyTimeframe = '15m' | '1h' | '4h' | '1d';
 export type BacktestRange = '6m' | '1y' | '2y';
 export type BacktestMode = 'portfolio' | 'independent';
 
-export const AUTO_STRATEGIES: AutoStrategy[] = ['SCALP_1H', 'SMC', 'STRUCTURE_123', 'SURGE_SCALP', 'NEWS_CATALYST'];
+export const AUTO_STRATEGIES: AutoStrategy[] = ['XS_FLOW', 'XS_ALPHA', 'SCALP_1H', 'SMC'];
 
 export const STRATEGY_LABELS: Record<StrategyTag, string> = {
-  SCALP_1H: '短線狙擊',
-  SMC: 'SMC 聰明錢',
-  STRUCTURE_123: '1-2-3 結構',
-  SURGE_SCALP: '爆升快炒',
-  NEWS_CATALYST: '動能＋新聞',
+  XS_FLOW: 'AI 截面資金流',
+  XS_ALPHA: 'Beta 中性 Alpha',
+  SCALP_1H: '短線狙擊 v2',
+  SMC: 'SMC 快打 v2',
   MANUAL: '手動',
 };
 
@@ -110,6 +109,23 @@ export interface SmcAnalysis {
   detail: string;
 }
 
+export interface CrossSectionalSnapshot {
+  breadth50: number; // fraction [0..1] of 40 coins above 1H EMA50
+  flow32: number;
+  flowZ: number;
+  rsZ: number;
+  compZ: number;
+  flowReady: boolean;
+  flowSide?: PositionSide;
+  flowDetail: string;
+  beta: number;
+  alphaZ: number;
+  er24: number;
+  alphaReady: boolean;
+  alphaSide?: PositionSide;
+  alphaDetail: string;
+}
+
 export interface MarketSnapshot {
   symbol: string;
   name: string;
@@ -130,9 +146,10 @@ export interface MarketSnapshot {
   activeSignals: AutoStrategy[];
   marketOpen: boolean;
   sparkline: number[];
+  xs?: CrossSectionalSnapshot;
   scalp: ScalpAnalysis;
-  structure: StructureChecklist;
-  surge: SurgeMetrics;
+  structure?: StructureChecklist;
+  surge?: SurgeMetrics;
   smc: SmcAnalysis;
   updatedAt: string;
   source: string;
@@ -154,20 +171,19 @@ export interface NewsItem {
 export interface RiskConfig {
   initialCapital: number; // aggregate (derived)
   capitalPerStrategy: number;
+  enableXsFlowEngine: boolean;
+  enableXsAlphaEngine: boolean;
   enableScalpEngine: boolean;
   enableSmcEngine: boolean;
-  enableStructureEngine: boolean;
-  enableSurgeEngine: boolean;
-  enableMomentumEngine: boolean;
   autoDisableLosers: boolean;
-  requireUptrendRegime: boolean; // only go long when daily trend is up
+  requireUptrendRegime: boolean; // legacy compat
   riskPerTradePct: number; // e.g. 0.01 = risk 1% of strategy equity per trade
   maxPositionPct: number; // notional cap per trade, e.g. 0.25
-  surgePositionPct: number; // legacy (unused, kept for compat)
+  surgePositionPct: number; // legacy compat
   maxOpenPositions: number; // per strategy
   maxStrategiesPerSymbol?: number; // cross-strategy cap on the same symbol (default 3)
-  maxCryptoPositionsPerStrategy?: number; // crypto concentration cap per strategy (default 4)
-  maxSameDirectionPerStrategy?: number; // directional concentration cap per strategy (default 6)
+  maxCryptoPositionsPerStrategy?: number; // crypto concentration cap per strategy (default 8)
+  maxSameDirectionPerStrategy?: number; // directional concentration cap per strategy (default 8)
   notificationsEnabled?: boolean;
   notifyOnEntry?: boolean;
   notifyOnExit?: boolean;
@@ -212,6 +228,7 @@ export interface Position {
   trailPct: number | null;
   trailDist?: number | null;
   trailActivatePrice?: number | null;
+  maxHoldHours?: number | null;
   stopKind: 'initial' | 'breakeven' | 'trail';
   partialTaken: boolean;
   breakevenLocked: boolean;
@@ -232,16 +249,16 @@ export interface TradeExecution {
   side: PositionSide;
   action: TradeAction;
   reason:
+    | 'XS_FLOW_ENTRY'
+    | 'XS_ALPHA_ENTRY'
     | 'SCALP_1H_ENTRY'
     | 'SMC_ENTRY'
-    | 'STRUCTURE_123'
-    | 'SURGE_BREAKOUT'
-    | 'SIGNAL_ENTRY'
     | 'PARTIAL_TAKE_PROFIT'
     | 'TAKE_PROFIT'
     | 'STOP_LOSS'
     | 'BREAKEVEN_STOP'
     | 'TRAILING_STOP'
+    | 'TIME_EXIT'
     | 'SIGNAL_EXIT'
     | 'MANUAL';
   quantity: number;
@@ -398,4 +415,6 @@ export interface DeskState {
   lastEntryBar?: Record<string, number>;
   cooldownUntilMap?: Record<string, number>;
   lastDailySummaryDate?: string;
+  marketBreadth50?: number;
+  btcMacroBias?: 'BULL' | 'BEAR' | 'NEUTRAL';
 }

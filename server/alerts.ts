@@ -1,5 +1,6 @@
 import type { DeskState, Position, TradeExecution } from '../shared/types.js';
 import { AUTO_STRATEGIES } from '../shared/types.js';
+import { formatPrice } from './priceFormat.js';
 
 export type AlertLevel = 'info' | 'trade' | 'warn' | 'error';
 
@@ -29,17 +30,17 @@ const LEVEL_EMOJI: Record<AlertLevel, string> = {
 };
 
 const EXIT_REASON_LABELS: Record<TradeExecution['reason'], string> = {
-  SCALP_1H_ENTRY: '短線狙擊入場',
-  SMC_ENTRY: 'SMC 聰明錢入場',
-  STRUCTURE_123: '1-2-3 結構入場',
-  SURGE_BREAKOUT: '爆升快炒入場',
-  SIGNAL_ENTRY: '動能＋新聞入場',
+  XS_FLOW_ENTRY: 'AI 截面資金流入場',
+  XS_ALPHA_ENTRY: 'Beta 中性 Alpha 入場',
+  SCALP_1H_ENTRY: '短線狙擊 v2 入場',
+  SMC_ENTRY: 'SMC 快打 v2 入場',
   PARTIAL_TAKE_PROFIT: '分批止盈',
   TAKE_PROFIT: '目標止盈',
   STOP_LOSS: '止損離場',
   BREAKEVEN_STOP: '保本離場',
   TRAILING_STOP: '移動止盈',
-  SIGNAL_EXIT: '新聞動能反轉離場',
+  TIME_EXIT: '36h 限時平倉',
+  SIGNAL_EXIT: '新聞衝擊主動離場',
   MANUAL: '手動平倉',
 };
 
@@ -54,10 +55,7 @@ export function getAlertCapabilities(): AlertCapabilities {
 }
 
 function fmtPrice(v: number): string {
-  if (!Number.isFinite(v)) return '0';
-  if (Math.abs(v) >= 100) return v.toFixed(2);
-  if (Math.abs(v) >= 1) return v.toFixed(4);
-  return v.toFixed(6);
+  return formatPrice(v);
 }
 
 function fmtSignedUsd(v: number): string {
