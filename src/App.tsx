@@ -46,14 +46,55 @@ function formatMoney(n: number): string {
 function formatPrice(n: number): string {
   const abs = Math.abs(n);
   if (!Number.isFinite(abs)) return '$0';
+  if (abs === 0) return '$0.00';
   if (abs >= 1000) {
     return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
   if (abs >= 100) return `$${n.toFixed(2)}`;
   if (abs >= 1) return `$${n.toFixed(4)}`;
-  if (abs >= 0.01) return `$${n.toFixed(5)}`;
-  if (abs >= 0.0001) return `$${n.toFixed(7)}`;
-  return `$${n.toFixed(9)}`;
+  if (abs >= 0.01) return `$${n.toFixed(6)}`;
+  if (abs >= 0.0001) return `$${n.toFixed(8)}`;
+  return `$${n.toFixed(10)}`;
+}
+
+function formatHoldMinutes(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes < 0) return '0m';
+  if (minutes < 1) return '<1m';
+  if (minutes < 60) return `${Math.round(minutes)}m`;
+  const hours = minutes / 60;
+  if (hours >= 100) return `${Math.round(hours)}h`;
+  return `${hours.toFixed(1)}h`;
+}
+
+function getLiveHoldInfo(
+  openedAt: string,
+  nowMs: number,
+  maxHoldHours?: number | null
+): { label: string; title: string; nearLimit: boolean } | null {
+  const openedMs = Date.parse(openedAt);
+  if (!Number.isFinite(openedMs)) return null;
+  const elapsedMinutes = Math.max(0, (nowMs - openedMs) / 60_000);
+  const elapsedHours = elapsedMinutes / 60;
+  const elapsedStr = formatHoldMinutes(elapsedMinutes);
+
+  if (typeof maxHoldHours === 'number' && Number.isFinite(maxHoldHours) && maxHoldHours > 0) {
+    const remainingHours = Math.max(0, maxHoldHours - elapsedHours);
+    const remainingStr =
+      remainingHours >= 1
+        ? `${remainingHours.toFixed(1)}h`
+        : `${Math.max(0, Math.round(remainingHours * 60))}m`;
+    return {
+      label: `已持 ${elapsedStr} / ${maxHoldHours}h`,
+      title: `開倉時間 ${formatTime(openedAt)} · 已持倉 ${elapsedStr} · 距離限時平倉尚餘 ${remainingStr}（上限 ${maxHoldHours}h）`,
+      nearLimit: elapsedHours / maxHoldHours >= 0.8,
+    };
+  }
+
+  return {
+    label: `已持 ${elapsedStr}`,
+    title: `開倉時間 ${formatTime(openedAt)} · 已持倉 ${elapsedStr}`,
+    nearLimit: false,
+  };
 }
 
 function formatTime(iso: string): string {
@@ -202,6 +243,13 @@ export function App() {
   const [showRiskModal, setShowRiskModal] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [selectedPositionId, setSelectedPositionId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -281,10 +329,19 @@ export function App() {
     [state, selectedSymbol]
   );
 
-  const selectedPosition = useMemo(
-    () => state?.positions.find((p) => p.symbol === selectedMarket?.symbol),
+  const selectedSymbolPositions = useMemo(
+    () => (selectedMarket ? state?.positions.filter((p) => p.symbol === selectedMarket.symbol) ?? [] : []),
     [state, selectedMarket]
   );
+
+  const selectedPosition = useMemo(() => {
+    if (selectedSymbolPositions.length === 0) return undefined;
+    if (selectedPositionId) {
+      const exact = selectedSymbolPositions.find((p) => p.id === selectedPositionId);
+      if (exact) return exact;
+    }
+    return selectedSymbolPositions[0];
+  }, [selectedSymbolPositions, selectedPositionId]);
 
   const filteredMarkets = useMemo(() => {
     if (!state) return [];
@@ -401,6 +458,8 @@ export function App() {
   const xs = selectedMarket?.xs;
   const scalp = selectedMarket?.scalp;
   const smc = selectedMarket?.smc;
+  const marketCount = state.markets.length;
+  const altCount = Math.max(0, marketCount - 1);
   const breadthPct = Math.round((state.marketBreadth50 ?? xs?.breadth50 ?? 0.5) * 100);
   const btcMacro = state.btcMacroBias ?? 'NEUTRAL';
 
@@ -422,7 +481,7 @@ export function App() {
               </span>
             </div>
             <div className="brand-sub">
-              v7 AI 快打終端 · 截面資金流 / 去Beta Alpha / 短線狙擊v2 / SMC快打v2 · 40 隻 24/7 Crypto
+              v7 AI 快打終端 · 截面資金流 / 去Beta Alpha / 短線狙擊v2 / SMC快打v2 · {marketCount} 隻 24/7 Crypto
             </div>
           </div>
         </div>
@@ -510,7 +569,7 @@ export function App() {
                 className={`breadth-pill mono ${
                   breadthPct >= 52 ? 'breadth-bull' : breadthPct <= 48 ? 'breadth-bear' : ''
                 }`}
-                title="40 隻高流動性 Crypto 中收高於 1H EMA50 嘅比例（≥52% 准做多，≤48% 准做空）"
+                title={`${marketCount} 隻高流動性 Crypto 中收高於 1H EMA50 嘅比例（≥52% 准做多，≤48% 准做空）`}
               >
                 BR50 {breadthPct}% · BTC {btcMacro}
               </span>
@@ -667,6 +726,25 @@ export function App() {
                       {selectedMarket.change24hPct >= 0 ? '+' : ''}
                       {selectedMarket.change24hPct}%
                     </span>
+                    {selectedSymbolPositions.length > 1 && (
+                      <div
+                        className="chart-pos-switcher"
+                        title="此標的多策略同時持倉，點擊切換圖表顯示之倉位線"
+                      >
+                        {selectedSymbolPositions.map((pos) => (
+                          <button
+                            key={pos.id}
+                            type="button"
+                            className={`strat-badge strat-${pos.strategy} chart-pos-btn ${
+                              selectedPosition?.id === pos.id ? 'active' : ''
+                            }`}
+                            onClick={() => setSelectedPositionId(pos.id)}
+                          >
+                            {strategyLabel(pos.strategy)} · {pos.side}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <div className="indicator-pills mono">
                     <span className="pill">RSI {selectedMarket.rsi14}</span>
@@ -681,159 +759,118 @@ export function App() {
                 </div>
 
                 {/* 2×2 Live v7 AI Strategy Inspector Grid */}
-                {smc && (
-                  <div className="strategy-inspector-grid">
-                    {/* Card 1: AI 截面資金流 (XS_FLOW 1H) */}
-                    <div className={`checklist-box inspector-card ${xs?.flowReady ? 'card-ready-xsflow' : ''}`}>
-                      <div className="checklist-head">
-                        <span className="inspector-title">
-                          <Flame size={12} className="text-cyan" />
-                          <span>AI 截面資金流</span>
-                          <span className="tf-badge mono">1H</span>
-                          {xs?.flowSide ? (
-                            <span className={`side-badge side-${xs.flowSide}`}>{xs.flowSide}</span>
-                          ) : (
-                            <span className="side-badge side-NEUTRAL">L+S</span>
-                          )}
-                        </span>
-                        <span
-                          className={`mono ${xs?.flowReady ? 'text-green' : 'text-muted'}`}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: xs?.flowReady ? 700 : 400 }}
-                        >
-                          {xs ? `${xs.compZ >= 0 ? '+' : ''}${xs.compZ.toFixed(2)}σ` : '—'}
-                          {xs?.flowReady ? <Check size={11} /> : <Lock size={10} />}
-                        </span>
+                <div className="strategy-inspector-grid">
+                  {/* Card 1: AI 截面資金流 (XS_FLOW 1H) */}
+                  <div className={`checklist-box inspector-card ${xs?.flowReady ? 'card-ready-xsflow' : ''}`}>
+                    <div className="checklist-head">
+                      <span className="inspector-title">
+                        <Flame size={12} className="text-cyan" />
+                        <span>AI 截面資金流</span>
+                        <span className="tf-badge mono">1H</span>
+                        {xs?.flowSide ? (
+                          <span className={`side-badge side-${xs.flowSide}`}>{xs.flowSide}</span>
+                        ) : (
+                          <span className="side-badge side-NEUTRAL">L+S</span>
+                        )}
+                      </span>
+                      <span
+                        className={`mono ${xs?.flowReady ? 'text-green' : 'text-muted'}`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: xs?.flowReady ? 700 : 400 }}
+                      >
+                        {xs ? `${xs.compZ >= 0 ? '+' : ''}${xs.compZ.toFixed(2)}σ` : '—'}
+                        {xs?.flowReady ? <Check size={11} /> : <Lock size={10} />}
+                      </span>
+                    </div>
+                    <div className="xs-metric-row mono">
+                      <div className="xs-chip">
+                        <span>廣度 BR50</span>
+                        <strong className={breadthPct >= 52 ? 'text-green' : breadthPct <= 48 ? 'text-short' : ''}>
+                          {breadthPct}%
+                        </strong>
                       </div>
-                      <div className="xs-metric-row mono">
-                        <div className="xs-chip">
-                          <span>廣度 BR50</span>
-                          <strong className={breadthPct >= 52 ? 'text-green' : breadthPct <= 48 ? 'text-short' : ''}>
-                            {breadthPct}%
-                          </strong>
-                        </div>
-                        <div className="xs-chip">
-                          <span>32h 資金流</span>
-                          <strong className={Math.abs(xs?.flowZ ?? 0) > 1.5 ? 'text-cyan' : ''}>
-                            {xs ? `${xs.flowZ >= 0 ? '+' : ''}${xs.flowZ.toFixed(1)}σ` : '—'}
-                          </strong>
-                        </div>
-                        <div className="xs-chip">
-                          <span>7D 相對強弱</span>
-                          <strong className={Math.abs(xs?.rsZ ?? 0) > 1.0 ? 'text-cyan' : ''}>
-                            {xs ? `${xs.rsZ >= 0 ? '+' : ''}${xs.rsZ.toFixed(1)}σ` : '—'}
-                          </strong>
-                        </div>
+                      <div className="xs-chip">
+                        <span>32h 資金流</span>
+                        <strong className={Math.abs(xs?.flowZ ?? 0) > 1.5 ? 'text-cyan' : ''}>
+                          {xs ? `${xs.flowZ >= 0 ? '+' : ''}${xs.flowZ.toFixed(1)}σ` : '—'}
+                        </strong>
                       </div>
-                      <div className="gate-detail" title={xs?.flowDetail ?? ''}>
-                        {xs?.flowDetail || '同步計算 40 隻幣 MAD Z-Score 資金流與 7D 相對強弱…'}
+                      <div className="xs-chip">
+                        <span>7D 相對強弱</span>
+                        <strong className={Math.abs(xs?.rsZ ?? 0) > 1.0 ? 'text-cyan' : ''}>
+                          {xs ? `${xs.rsZ >= 0 ? '+' : ''}${xs.rsZ.toFixed(1)}σ` : '—'}
+                        </strong>
                       </div>
                     </div>
+                    <div className="gate-detail" title={xs?.flowDetail ?? ''}>
+                      {xs?.flowDetail || `同步計算 ${marketCount} 隻幣 MAD Z-Score 資金流與 7D 相對強弱…`}
+                    </div>
+                  </div>
 
-                    {/* Card 2: Beta 中性 Alpha (XS_ALPHA 1H) */}
-                    <div className={`checklist-box inspector-card ${xs?.alphaReady ? 'card-ready-xsalpha' : ''}`}>
-                      <div className="checklist-head">
-                        <span className="inspector-title">
-                          <Brain size={12} className="text-purple" />
-                          <span>Beta 中性 Alpha</span>
-                          <span className="tf-badge mono">1H</span>
-                          {xs?.alphaSide ? (
-                            <span className={`side-badge side-${xs.alphaSide}`}>{xs.alphaSide}</span>
-                          ) : (
-                            <span className="side-badge side-NEUTRAL">L+S</span>
-                          )}
-                        </span>
-                        <span
-                          className={`mono ${xs?.alphaReady ? 'text-green' : 'text-muted'}`}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: xs?.alphaReady ? 700 : 400 }}
-                        >
+                  {/* Card 2: Beta 中性 Alpha (XS_ALPHA 1H) */}
+                  <div className={`checklist-box inspector-card ${xs?.alphaReady ? 'card-ready-xsalpha' : ''}`}>
+                    <div className="checklist-head">
+                      <span className="inspector-title">
+                        <Brain size={12} className="text-purple" />
+                        <span>Beta 中性 Alpha</span>
+                        <span className="tf-badge mono">1H</span>
+                        {xs?.alphaSide ? (
+                          <span className={`side-badge side-${xs.alphaSide}`}>{xs.alphaSide}</span>
+                        ) : (
+                          <span className="side-badge side-NEUTRAL">L+S</span>
+                        )}
+                      </span>
+                      <span
+                        className={`mono ${xs?.alphaReady ? 'text-green' : 'text-muted'}`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: xs?.alphaReady ? 700 : 400 }}
+                      >
+                        {xs ? `${xs.alphaZ >= 0 ? '+' : ''}${xs.alphaZ.toFixed(2)}σ` : '—'}
+                        {xs?.alphaReady ? <Check size={11} /> : <Lock size={10} />}
+                      </span>
+                    </div>
+                    <div className="xs-metric-row mono">
+                      <div className="xs-chip">
+                        <span>168h OLS β</span>
+                        <strong>{xs ? xs.beta.toFixed(2) : '—'}</strong>
+                      </div>
+                      <div className="xs-chip">
+                        <span>殘差 Alpha</span>
+                        <strong className={Math.abs(xs?.alphaZ ?? 0) >= 1.8 ? 'text-purple' : ''}>
                           {xs ? `${xs.alphaZ >= 0 ? '+' : ''}${xs.alphaZ.toFixed(2)}σ` : '—'}
-                          {xs?.alphaReady ? <Check size={11} /> : <Lock size={10} />}
-                        </span>
+                        </strong>
                       </div>
-                      <div className="xs-metric-row mono">
-                        <div className="xs-chip">
-                          <span>168h OLS β</span>
-                          <strong>{xs ? xs.beta.toFixed(2) : '—'}</strong>
-                        </div>
-                        <div className="xs-chip">
-                          <span>殘差 Alpha</span>
-                          <strong className={Math.abs(xs?.alphaZ ?? 0) >= 1.8 ? 'text-purple' : ''}>
-                            {xs ? `${xs.alphaZ >= 0 ? '+' : ''}${xs.alphaZ.toFixed(2)}σ` : '—'}
-                          </strong>
-                        </div>
-                        <div className="xs-chip">
-                          <span>效率 ER24</span>
-                          <strong className={(xs?.er24 ?? 0) >= 0.45 ? 'text-green' : ''}>
-                            {xs ? xs.er24.toFixed(2) : '—'}
-                          </strong>
-                        </div>
-                      </div>
-                      <div className="gate-detail" title={xs?.alphaDetail ?? ''}>
-                        {xs?.alphaDetail || '即時迴歸剔除 BTC Beta，捕捉 39 隻山寨幣獨立 Alpha…'}
+                      <div className="xs-chip">
+                        <span>效率 ER24</span>
+                        <strong className={(xs?.er24 ?? 0) >= 0.45 ? 'text-green' : ''}>
+                          {xs ? xs.er24.toFixed(2) : '—'}
+                        </strong>
                       </div>
                     </div>
-
-                    {/* Card 3: 短線狙擊 v2 (SCALP_1H) */}
-                    <div className={`checklist-box inspector-card ${scalp?.ready ? 'card-ready-scalp' : ''}`}>
-                      <div className="checklist-head">
-                        <span className="inspector-title">
-                          <Zap size={12} className="text-electric" />
-                          <span>短線狙擊 v2</span>
-                          <span className="tf-badge mono">1H</span>
-                          <span className="mono text-muted" style={{ fontSize: 10 }}>
-                            {scalp?.passedCount ?? 0}/5
-                          </span>
-                          <span className="side-badge side-SHORT">SHORT</span>
-                        </span>
-                        <span className="inspector-right">
-                          {scalp && Number.isFinite(scalp.atrPct) && (
-                            <span className="atr-pill mono">ATR {scalp.atrPct.toFixed(2)}%</span>
-                          )}
-                          <span
-                            className={`mono ${scalp?.ready ? 'text-green' : 'text-muted'}`}
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
-                          >
-                            {scalp?.ready ? (
-                              <>
-                                <Check size={11} /> 齊勾
-                              </>
-                            ) : (
-                              <>
-                                <Lock size={10} /> 未齊
-                              </>
-                            )}
-                          </span>
-                        </span>
-                      </div>
-                      <div className="gates-grid gates-5">
-                        {(scalp?.gates ?? []).map((g) => (
-                          <div key={g.label} className={`gate-chip ${g.passed ? 'passed' : ''}`} title={g.detail}>
-                            {g.passed ? <Check size={10} /> : null}
-                            <span>{g.label.split(' ')[0]}</span>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="gate-detail" title={scalp?.detail ?? ''}>
-                        {scalp?.detail || '等待 BTC 1D 宏觀空頭＋1H EMA20/50 死叉訊號…'}
-                      </div>
+                    <div className="gate-detail" title={xs?.alphaDetail ?? ''}>
+                      {xs?.alphaDetail || `即時迴歸剔除 BTC Beta，捕捉 ${altCount} 隻山寨幣獨立 Alpha…`}
                     </div>
+                  </div>
 
-                    {/* Card 4: SMC 快打 v2 (4H→1H) */}
-                    <div className={`checklist-box inspector-card ${smc.ready ? 'card-ready' : ''}`}>
-                      <div className="checklist-head">
-                        <span className="inspector-title">
-                          <span>SMC 快打 v2</span>
-                          <span className="tf-badge mono">4H→1H</span>
-                          <span className="mono text-muted" style={{ fontSize: 10 }}>
-                            {smc.passedCount}/5
-                          </span>
-                          <span className="side-badge side-SHORT">SHORT</span>
+                  {/* Card 3: 短線狙擊 v2 (SCALP_1H) */}
+                  <div className={`checklist-box inspector-card ${scalp?.ready ? 'card-ready-scalp' : ''}`}>
+                    <div className="checklist-head">
+                      <span className="inspector-title">
+                        <Zap size={12} className="text-electric" />
+                        <span>短線狙擊 v2</span>
+                        <span className="tf-badge mono">1H</span>
+                        <span className="mono text-muted" style={{ fontSize: 10 }}>
+                          {scalp?.passedCount ?? 0}/5
                         </span>
+                        <span className="side-badge side-SHORT">SHORT</span>
+                      </span>
+                      <span className="inspector-right">
+                        {scalp && Number.isFinite(scalp.atrPct) && (
+                          <span className="atr-pill mono">ATR {scalp.atrPct.toFixed(2)}%</span>
+                        )}
                         <span
-                          className={`mono ${smc.ready ? 'text-green' : 'text-muted'}`}
+                          className={`mono ${scalp?.ready ? 'text-green' : 'text-muted'}`}
                           style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
                         >
-                          {smc.ready ? (
+                          {scalp?.ready ? (
                             <>
                               <Check size={11} /> 齊勾
                             </>
@@ -843,27 +880,69 @@ export function App() {
                             </>
                           )}
                         </span>
-                      </div>
-                      <div className="gates-grid gates-5">
-                        {smc.gates.map((g) => (
-                          <div key={g.label} className={`gate-chip ${g.passed ? 'passed' : ''}`} title={g.detail}>
-                            {g.passed ? <Check size={10} /> : null}
-                            <span>{g.label.split(' ')[0]}</span>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="gate-detail" title={smc.detail}>
-                        {smc.detail}
-                      </div>
+                      </span>
+                    </div>
+                    <div className="gates-grid gates-5">
+                      {(scalp?.gates ?? []).map((g) => (
+                        <div key={g.label} className={`gate-chip ${g.passed ? 'passed' : ''}`} title={g.detail}>
+                          {g.passed ? <Check size={10} /> : null}
+                          <span>{g.label.split(' ')[0]}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="gate-detail" title={scalp?.detail ?? ''}>
+                      {scalp?.detail || '等待 BTC 1D 宏觀空頭＋1H EMA20/50 死叉訊號…'}
                     </div>
                   </div>
-                )}
+
+                  {/* Card 4: SMC 快打 v2 (4H→1H) */}
+                  <div className={`checklist-box inspector-card ${smc?.ready ? 'card-ready' : ''}`}>
+                    <div className="checklist-head">
+                      <span className="inspector-title">
+                        <span>SMC 快打 v2</span>
+                        <span className="tf-badge mono">4H→1H</span>
+                        <span className="mono text-muted" style={{ fontSize: 10 }}>
+                          {smc?.passedCount ?? 0}/5
+                        </span>
+                        <span className="side-badge side-SHORT">SHORT</span>
+                      </span>
+                      <span
+                        className={`mono ${smc?.ready ? 'text-green' : 'text-muted'}`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                      >
+                        {smc?.ready ? (
+                          <>
+                            <Check size={11} /> 齊勾
+                          </>
+                        ) : (
+                          <>
+                            <Lock size={10} /> 未齊
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <div className="gates-grid gates-5">
+                      {(smc?.gates ?? []).map((g) => (
+                        <div key={g.label} className={`gate-chip ${g.passed ? 'passed' : ''}`} title={g.detail}>
+                          {g.passed ? <Check size={10} /> : null}
+                          <span>{g.label.split(' ')[0]}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="gate-detail" title={smc?.detail ?? ''}>
+                      {smc?.detail || '等待 4H→1H SMC 掃流動性＋FVG/OB 回踩訊號…'}
+                    </div>
+                  </div>
+                </div>
               </>
             )}
 
             <CandleChart
               candles={candles}
               positionSide={selectedPosition?.side}
+              positionStrategyLabel={
+                selectedPosition ? strategyLabel(selectedPosition.strategy) : undefined
+              }
               entryPrice={selectedPosition?.entryPrice}
               stopLossPrice={selectedPosition?.stopLossPrice ?? smc?.stop ?? undefined}
               stopKind={selectedPosition?.stopKind}
@@ -893,7 +972,7 @@ export function App() {
             <div className="news-list">
               {state.news.length === 0 ? (
                 <div className="text-muted" style={{ padding: 16 }}>
-                  正在抓取 Yahoo Finance / CNBC / CoinDesk 即時財經新聞...
+                  正在抓取 Cointelegraph / Decrypt / The Block 即時加密貨幣催化劑新聞...
                 </div>
               ) : (
                 state.news.map((item) => (
@@ -1159,103 +1238,112 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody className="mono">
-                    {filteredPositions.map((p) => (
-                      <tr
-                        key={p.id}
-                        className="clickable-row"
-                        onClick={() => setSelectedSymbol(p.symbol)}
-                      >
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                            <span style={{ fontWeight: 600 }}>{p.symbol}</span>
-                            <span className={`side-badge side-${p.side ?? 'LONG'}`}>{p.side ?? 'LONG'}</span>
-                            <span className={`strat-badge strat-${p.strategy}`}>
-                              {strategyLabel(p.strategy)}
-                            </span>
-                            {p.breakevenLocked && (
-                              <span className="be-badge">已套現 50% · 保本</span>
-                            )}
-                            {p.maxHoldHours && (
-                              <span className="pill mono" style={{ padding: '1px 5px', fontSize: 9.5 }}>
-                                {p.maxHoldHours}h限時
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 10,
-                              color: 'var(--text-muted)',
-                              fontFamily: 'var(--font-sans)',
-                              maxWidth: 165,
-                              whiteSpace: 'nowrap',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              marginTop: 2,
-                            }}
-                            title={p.thesis}
-                          >
-                            {p.thesis}
-                          </div>
-                        </td>
-                        <td>
-                          <div>{formatPrice(p.entryPrice)}</div>
-                          <div className="text-muted">{formatPrice(p.currentPrice)}</div>
-                        </td>
-                        <td
-                          className="sl-trail-cell"
-                          title={
-                            p.trailActivatePrice
-                              ? `止損 ${formatPrice(p.stopLossPrice)} · 移動止盈啟動價 ${formatPrice(p.trailActivatePrice)}（追蹤距離 ${formatPrice(p.trailDist ?? 0)}）· 極限封頂 ${formatPrice(p.takeProfitPrice)}`
-                              : `止損 ${formatPrice(p.stopLossPrice)} · 目標 ${formatPrice(p.takeProfitPrice)}`
-                          }
+                    {filteredPositions.map((p) => {
+                      const holdInfo = getLiveHoldInfo(p.openedAt, nowMs, p.maxHoldHours);
+                      return (
+                        <tr
+                          key={p.id}
+                          className="clickable-row"
+                          onClick={() => {
+                            setSelectedSymbol(p.symbol);
+                            setSelectedPositionId(p.id);
+                          }}
                         >
-                          <div
-                            className={
-                              p.stopKind === 'trail'
-                                ? 'text-green'
-                                : p.breakevenLocked
-                                  ? 'text-cyan'
-                                  : 'text-red'
+                          <td>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 600 }}>{p.symbol}</span>
+                              <span className={`side-badge side-${p.side ?? 'LONG'}`}>{p.side ?? 'LONG'}</span>
+                              <span className={`strat-badge strat-${p.strategy}`}>
+                                {strategyLabel(p.strategy)}
+                              </span>
+                              {p.breakevenLocked && (
+                                <span className="be-badge">已套現 50% · 保本</span>
+                              )}
+                              {holdInfo && (
+                                <span
+                                  className={`hold-pill mono ${holdInfo.nearLimit ? 'hold-pill-warn' : ''}`}
+                                  title={holdInfo.title}
+                                >
+                                  {holdInfo.label}
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 10,
+                                color: 'var(--text-muted)',
+                                fontFamily: 'var(--font-sans)',
+                                maxWidth: 165,
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                marginTop: 2,
+                              }}
+                              title={p.thesis}
+                            >
+                              {p.thesis}
+                            </div>
+                          </td>
+                          <td>
+                            <div>{formatPrice(p.entryPrice)}</div>
+                            <div className="text-muted">{formatPrice(p.currentPrice)}</div>
+                          </td>
+                          <td
+                            className="sl-trail-cell"
+                            title={
+                              p.trailActivatePrice
+                                ? `止損 ${formatPrice(p.stopLossPrice)} · 移動止盈啟動價 ${formatPrice(p.trailActivatePrice)}（追蹤距離 ${formatPrice(p.trailDist ?? 0)}）· 極限封頂 ${formatPrice(p.takeProfitPrice)}`
+                                : `止損 ${formatPrice(p.stopLossPrice)} · 目標 ${formatPrice(p.takeProfitPrice)}`
                             }
                           >
-                            {p.stopKind === 'trail' ? 'TRAIL ' : 'SL '}
-                            {formatPrice(p.stopLossPrice)}
-                          </div>
-                          {p.trailActivatePrice ? (
-                            <div className={p.stopKind === 'trail' ? 'text-cyan' : 'text-green'} style={{ fontSize: 10 }}>
-                              {p.stopKind === 'trail'
-                                ? `追蹤中 (±${formatPrice(p.trailDist ?? 0)})`
-                                : `啟動 ${formatPrice(p.trailActivatePrice)}`}
+                            <div
+                              className={
+                                p.stopKind === 'trail'
+                                  ? 'text-green'
+                                  : p.breakevenLocked
+                                    ? 'text-cyan'
+                                    : 'text-red'
+                              }
+                            >
+                              {p.stopKind === 'trail' ? 'TRAIL ' : 'SL '}
+                              {formatPrice(p.stopLossPrice)}
                             </div>
-                          ) : (
-                            <div className="text-green" style={{ fontSize: 10 }}>
-                              TP {formatPrice(p.takeProfitPrice)}
+                            {p.trailActivatePrice ? (
+                              <div className={p.stopKind === 'trail' ? 'text-cyan' : 'text-green'} style={{ fontSize: 10 }}>
+                                {p.stopKind === 'trail'
+                                  ? `追蹤中 (±${formatPrice(p.trailDist ?? 0)})`
+                                  : `啟動 ${formatPrice(p.trailActivatePrice)}`}
+                              </div>
+                            ) : (
+                              <div className="text-green" style={{ fontSize: 10 }}>
+                                TP {formatPrice(p.takeProfitPrice)}
+                              </div>
+                            )}
+                            <RMultipleBar position={p} />
+                          </td>
+                          <td>{formatMoney(p.marketValue)}</td>
+                          <td className={p.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>
+                            {p.unrealizedPnl >= 0 ? '+' : ''}
+                            {formatMoney(p.unrealizedPnl)}
+                            <div style={{ fontSize: 10 }}>
+                              ({p.unrealizedPnlPct >= 0 ? '+' : ''}
+                              {p.unrealizedPnlPct}%)
                             </div>
-                          )}
-                          <RMultipleBar position={p} />
-                        </td>
-                        <td>{formatMoney(p.marketValue)}</td>
-                        <td className={p.unrealizedPnl >= 0 ? 'text-green' : 'text-red'}>
-                          {p.unrealizedPnl >= 0 ? '+' : ''}
-                          {formatMoney(p.unrealizedPnl)}
-                          <div style={{ fontSize: 10 }}>
-                            ({p.unrealizedPnlPct >= 0 ? '+' : ''}
-                            {p.unrealizedPnlPct}%)
-                          </div>
-                        </td>
-                        <td>
-                          <button
-                            className="btn btn-sm btn-danger"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleClosePosition(p.id);
-                            }}
-                          >
-                            平倉
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td>
+                            <button
+                              className="btn btn-sm btn-danger"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleClosePosition(p.id);
+                              }}
+                            >
+                              平倉
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )
@@ -1304,6 +1392,14 @@ export function App() {
                               <span className="trade-r-tag">
                                 {t.rMultiple >= 0 ? '+' : ''}
                                 {t.rMultiple.toFixed(2)}R
+                              </span>
+                            )}
+                            {typeof t.holdMinutes === 'number' && Number.isFinite(t.holdMinutes) && (
+                              <span
+                                className="trade-hold-tag"
+                                title={`持倉時長 ${formatHoldMinutes(t.holdMinutes)}`}
+                              >
+                                {formatHoldMinutes(t.holdMinutes)}
                               </span>
                             )}{' '}
                             ({t.reason})

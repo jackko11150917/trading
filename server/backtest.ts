@@ -4,6 +4,7 @@ import type {
   BacktestRange,
   BacktestReport,
   Candle,
+  CombinedPortfolioStats,
   PositionSide,
   RiskConfig,
   StrategyBacktestStats,
@@ -11,7 +12,11 @@ import type {
   WatchlistItem,
 } from '../shared/types.js';
 import { AUTO_STRATEGIES } from '../shared/types.js';
-import { buildCryptoMatrix, runCrossSectionalBacktest } from './crossSectional.js';
+import {
+  buildCryptoMatrix,
+  precomputeXsCandidates,
+  runCrossSectionalBacktest,
+} from './crossSectional.js';
 import { calculateEMASeries } from './indicators.js';
 import {
   aggregate4hCandles,
@@ -454,19 +459,11 @@ interface OpenPortfolioPos {
   scaledPnl: number;
 }
 
-/**
- * Event-driven portfolio allocator for single-asset strategies (SCALP_1H, SMC)
- * enforcing shared capital cash pool, maxOpenPositions, crypto & direction caps, and signal priority ranking.
- */
-export function simulatePortfolio(
-  strategy: AutoStrategy,
-  timeframe: StrategyTimeframe,
+function allocatePortfolioTrades(
   rawTrades: SimTrade[],
   cfg: RiskConfig,
-  capital: number,
-  periodStart: number,
-  periodEnd: number
-): StrategyBacktestStats {
+  capital: number
+): { accepted: SimTrade[]; maxConcurrent: number; skippedSignals: number } {
   const safeCapital = capital > 0 ? capital : 1;
   const fee = Math.max(0, cfg.feeBps / 10_000);
   const maxOpen = Math.max(1, cfg.maxOpenPositions);
@@ -596,11 +593,104 @@ export function simulatePortfolio(
     openPositions.length = 0;
   }
 
+  return { accepted, maxConcurrent, skippedSignals };
+}
+
+/**
+ * Event-driven portfolio allocator for single-asset strategies (SCALP_1H, SMC)
+ * enforcing shared capital cash pool, maxOpenPositions, crypto & direction caps, and signal priority ranking.
+ */
+export function simulatePortfolio(
+  strategy: AutoStrategy,
+  timeframe: StrategyTimeframe,
+  rawTrades: SimTrade[],
+  cfg: RiskConfig,
+  capital: number,
+  periodStart: number,
+  periodEnd: number
+): StrategyBacktestStats {
+  const safeCapital = capital > 0 ? capital : 1;
+  const { accepted, maxConcurrent, skippedSignals } = allocatePortfolioTrades(
+    rawTrades,
+    cfg,
+    safeCapital
+  );
   return summarize(strategy, timeframe, accepted, safeCapital, periodStart, periodEnd, {
     maxConcurrent,
     skippedSignals,
     portfolioEquityDD: true,
   });
+}
+
+function summarizeCombinedPortfolio(
+  allTrades: SimTrade[],
+  totalCapital: number,
+  periodStart: number,
+  periodEnd: number
+): CombinedPortfolioStats {
+  const safeCapital = totalCapital > 0 ? totalCapital : 1;
+  const sorted = [...allTrades].sort((a, b) => a.exitTime - b.exitTime);
+
+  let cum = 0;
+  let peakEquity = safeCapital;
+  let maxDdPct = 0;
+  let wins = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let holdSum = 0;
+
+  for (const t of sorted) {
+    cum += t.pnl;
+    holdSum += t.holdBars;
+    if (t.pnl > 0) {
+      wins += 1;
+      grossProfit += t.pnl;
+    } else {
+      grossLoss += Math.abs(t.pnl);
+    }
+    const eq = safeCapital + cum;
+    if (eq > peakEquity) peakEquity = eq;
+    if (peakEquity > 0) {
+      const dd = ((peakEquity - eq) / peakEquity) * 100;
+      if (dd > maxDdPct) maxDdPct = dd;
+    }
+  }
+
+  const hasSpan = Number.isFinite(periodStart) && periodEnd > periodStart;
+  const periodDays = hasSpan ? Math.max(1, (periodEnd - periodStart) / 86400) : 1;
+  const oosCutoff = hasSpan ? periodStart + (periodEnd - periodStart) * 0.6 : 0;
+  const oosList = hasSpan
+    ? sorted.filter((t) => t.entryTime >= oosCutoff)
+    : sorted.slice(Math.floor(sorted.length * 0.6));
+
+  let oosGP = 0;
+  let oosGL = 0;
+  let oosNet = 0;
+  for (const t of oosList) {
+    oosNet += t.pnl;
+    if (t.pnl > 0) oosGP += t.pnl;
+    else oosGL += Math.abs(t.pnl);
+  }
+
+  const netPnlPct = Number(((cum / safeCapital) * 100).toFixed(2));
+  const maxDrawdownPct = Number(maxDdPct.toFixed(2));
+  const returnToDd =
+    maxDrawdownPct > 0 ? Number((netPnlPct / maxDrawdownPct).toFixed(2)) : netPnlPct > 0 ? 99 : 0;
+
+  return {
+    trades: sorted.length,
+    tradesPerDay: Number((sorted.length / periodDays).toFixed(2)),
+    winRate: sorted.length ? Number(((wins / sorted.length) * 100).toFixed(1)) : 0,
+    profitFactor: grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 99 : 0,
+    netPnl: Number(cum.toFixed(2)),
+    netPnlPct,
+    maxDrawdownPct,
+    returnToDd,
+    avgHoldHours: sorted.length ? Number((holdSum / sorted.length).toFixed(1)) : 0,
+    oosProfitFactor: oosGL > 0 ? Number((oosGP / oosGL).toFixed(2)) : oosGP > 0 ? 99 : 0,
+    oosNetPnlPct: Number(((oosNet / safeCapital) * 100).toFixed(2)),
+    totalCapital: safeCapital,
+  };
 }
 
 export async function runBacktest(
@@ -633,19 +723,27 @@ export async function runBacktest(
 
   const results: BacktestReport['results'] = {};
   const portfolioResults: NonNullable<BacktestReport['portfolioResults']> = {};
+  const combinedAccepted: SimTrade[] = [];
 
-  // 1. Cross-sectional AI engines (XS_FLOW, XS_ALPHA) over the aligned 40-coin 1H matrix
+  // 1. Cross-sectional AI engines (XS_FLOW, XS_ALPHA) over the aligned crypto 1H matrix (single-pass precompute)
   const matrix = buildCryptoMatrix(usable.map(({ item, hist }) => ({ symbol: item.symbol, c1h: hist.c1h })));
   if (matrix) {
+    const rangeDays = range === '6m' ? 180 : range === '1y' ? 365 : 730;
+    const cutoff = matrix.times[matrix.T - 1] - rangeDays * 86400;
+    let xsStart = 250;
+    while (xsStart < matrix.T - 20 && matrix.times[xsStart] < cutoff) xsStart++;
+    const xsPre = precomputeXsCandidates(matrix, xsStart);
+
     for (const xsStrat of ['XS_FLOW', 'XS_ALPHA'] as const) {
-      const indRun = runCrossSectionalBacktest(matrix, xsStrat, cfg, capital, range, 'independent');
-      const portRun = runCrossSectionalBacktest(matrix, xsStrat, cfg, capital, range, 'portfolio');
+      const indRun = runCrossSectionalBacktest(matrix, xsStrat, cfg, capital, range, 'independent', xsPre);
+      const portRun = runCrossSectionalBacktest(matrix, xsStrat, cfg, capital, range, 'portfolio', xsPre);
       results[xsStrat] = summarize(xsStrat, '1h', indRun.trades, capital, indRun.from, indRun.to);
       portfolioResults[xsStrat] = summarize(xsStrat, '1h', portRun.trades, capital, portRun.from, portRun.to, {
         maxConcurrent: portRun.maxConcurrent,
         skippedSignals: portRun.skippedSignals,
         portfolioEquityDD: true,
       });
+      combinedAccepted.push(...portRun.trades);
     }
   }
 
@@ -662,10 +760,29 @@ export async function runBacktest(
   }
 
   results.SCALP_1H = summarize('SCALP_1H', '1h', scalpTrades, capital, periodFrom, periodTo);
-  portfolioResults.SCALP_1H = simulatePortfolio('SCALP_1H', '1h', scalpTrades, cfg, capital, periodFrom, periodTo);
+  const scalpAlloc = allocatePortfolioTrades(scalpTrades, cfg, capital);
+  portfolioResults.SCALP_1H = summarize('SCALP_1H', '1h', scalpAlloc.accepted, capital, periodFrom, periodTo, {
+    maxConcurrent: scalpAlloc.maxConcurrent,
+    skippedSignals: scalpAlloc.skippedSignals,
+    portfolioEquityDD: true,
+  });
+  combinedAccepted.push(...scalpAlloc.accepted);
 
   results.SMC = summarize('SMC', '1h', smcTrades, capital, periodFrom, periodTo);
-  portfolioResults.SMC = simulatePortfolio('SMC', '1h', smcTrades, cfg, capital, periodFrom, periodTo);
+  const smcAlloc = allocatePortfolioTrades(smcTrades, cfg, capital);
+  portfolioResults.SMC = summarize('SMC', '1h', smcAlloc.accepted, capital, periodFrom, periodTo, {
+    maxConcurrent: smcAlloc.maxConcurrent,
+    skippedSignals: smcAlloc.skippedSignals,
+    portfolioEquityDD: true,
+  });
+  combinedAccepted.push(...smcAlloc.accepted);
+
+  const combinedPortfolio = summarizeCombinedPortfolio(
+    combinedAccepted,
+    capital * AUTO_STRATEGIES.length,
+    periodFrom,
+    periodTo
+  );
 
   const maxCryptoCap = cfg.maxCryptoPositionsPerStrategy ?? cfg.maxOpenPositions;
   const maxDirCap = cfg.maxSameDirectionPerStrategy ?? cfg.maxOpenPositions;
@@ -677,15 +794,17 @@ export async function runBacktest(
     periodFrom: Number.isFinite(periodFrom) ? new Date(periodFrom * 1000).toISOString() : null,
     periodTo: periodTo > 0 ? new Date(periodTo * 1000).toISOString() : null,
     symbolsTested: usable.length,
+    watchlistCount: WATCHLIST.length,
     barsTested,
     capitalPerStrategy: capital,
     riskPerTradePct: cfg.riskPerTradePct,
     results,
     portfolioResults,
+    combinedPortfolio,
     notes: [
-      `v7 全 24/7 AI 快打系統（區間 ${spec.label}，涵蓋 ${usable.length} 個高流動性 Binance 市場，全引擎 1H 步進平均持倉 14–23 小時）；每筆冒 ${(cfg.riskPerTradePct * 100).toFixed(2)}% 風險（單倉上限 ${(cfg.maxPositionPct * 100).toFixed(0)}%），計入手續費 ${cfg.feeBps}bps＋雙向不利滑點 ${cfg.slippageBps}bps（來回 30bps）。`,
+      `v8 全 24/7 AI 快打系統（區間 ${spec.label}，涵蓋 ${usable.length} 個高流動性 Binance 市場，全引擎 1H 步進平均持倉 14–23 小時）；每筆冒 ${(cfg.riskPerTradePct * 100).toFixed(2)}% 風險（單倉上限 ${(cfg.maxPositionPct * 100).toFixed(0)}%），計入手續費 ${cfg.feeBps}bps＋雙向不利滑點 ${cfg.slippageBps}bps（來回 30bps）。`,
       `組合實戰模式：共用 $${capital.toLocaleString()} 現金池、最多 ${cfg.maxOpenPositions} 倉／策略、Crypto 上限 ${maxCryptoCap}、同方向上限 ${maxDirCap}，按 AI 訊號質素優先排序入場，並以複利動態權益縮放與真實淨值計算最大回撤。`,
-      'AI 截面引擎（XS_FLOW 資金流＋7D強弱、XS_ALPHA 168h OLS 去 Beta 殘差＋ER24）同步對比 40 隻幣計算 MAD Z-Score 與 40 幣廣度（BR50），搭配 36h 限時止盈與 Chandelier 追蹤，全部零未來函數偷睇。',
+      `AI 截面引擎（XS_FLOW 資金流＋7D強弱、XS_ALPHA 168h OLS 去 Beta 殘差＋ER24）同步對比 ${usable.length} 隻幣計算 MAD Z-Score 與 ${usable.length} 幣廣度（BR50），加入 1H ATR ≤ 3.5% 防爆衝極值濾網、36h 限時止盈與 Chandelier 追蹤，全部零未來函數偷睇。`,
       '強化版「短線狙擊 v2」加入 BTC 1D 宏觀空頭濾網並移除虧損嘅 Crypto 做多段；「SMC 快打 v2」移除隔夜跳空美股並改為 4H 掃流動性＋1H 追蹤出場，持倉週期縮短 4.3 倍。',
       '樣本內／樣本外（IS/OOS）按時間 60% / 40% 切分；所有實盤入場均會疊加即時新聞反向否決保護。過往回測唔代表將來回報。',
     ],

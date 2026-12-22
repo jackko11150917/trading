@@ -354,7 +354,7 @@ export function LiveAnalytics({ state }: { state: DeskState }) {
                 <strong>等待首筆實盤收線成交</strong>
                 {state.positions.length > 0
                   ? ` — 目前已有 ${state.positions.length} 個 24/7 實盤持倉運行中（AI 截面 ${xsStats.openCount} 倉 · 快打狙擊 ${sniperStats.openCount} 倉 ｜ 做多 ${longStats.openCount} · 做空 ${shortStats.openCount} · 投入市值 ${formatCompactMoney(totalOpenNotional)}），平倉後將自動統計 PF 與 R 倍數分佈。`
-                  : ' — 4 大 AI 引擎 24/7 實時監控 40 隻高流動性 Crypto，開倉並平倉後將自動彙整實盤勝率、PF 與 R 倍數分佈。'}
+                  : ` — 4 大 AI 引擎 24/7 實時監控 ${state.markets.length} 隻高流動性 Crypto，開倉並平倉後將自動彙整實盤勝率、PF 與 R 倍數分佈。`}
               </span>
             </div>
             {state.positions.length > 0 && (

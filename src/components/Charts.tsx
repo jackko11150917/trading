@@ -79,9 +79,20 @@ export function EquityChart({ data }: { data: EquityPoint[] }) {
   return <div ref={containerRef} style={{ width: '100%', height: 168 }} />;
 }
 
+function pricePrecision(price: number): number {
+  const abs = Math.abs(price);
+  if (!Number.isFinite(abs) || abs === 0) return 2;
+  if (abs >= 100) return 2;
+  if (abs >= 1) return 4;
+  if (abs >= 0.01) return 6;
+  if (abs >= 0.0001) return 8;
+  return 10;
+}
+
 export function CandleChart({
   candles,
   positionSide,
+  positionStrategyLabel,
   entryPrice,
   stopLossPrice,
   stopKind,
@@ -97,6 +108,7 @@ export function CandleChart({
 }: {
   candles: Candle[];
   positionSide?: PositionSide;
+  positionStrategyLabel?: string;
   entryPrice?: number;
   stopLossPrice?: number;
   stopKind?: 'initial' | 'breakeven' | 'trail';
@@ -141,14 +153,6 @@ export function CandleChart({
       height: 270,
     });
 
-    const series = chart.addCandlestickSeries({
-      upColor: '#10b981',
-      downColor: '#ef4444',
-      borderVisible: false,
-      wickUpColor: '#10b981',
-      wickDownColor: '#ef4444',
-    });
-
     const deduped = new Map<number, Candle>();
     for (const c of candles) {
       deduped.set(c.time, c);
@@ -162,6 +166,23 @@ export function CandleChart({
         low: c.low,
         close: c.close,
       }));
+
+    const latestClose = sorted[sorted.length - 1]?.close ?? entryPrice ?? stopLossPrice ?? 0;
+    const precision = pricePrecision(latestClose);
+    const minMove = Number((10 ** -precision).toFixed(precision));
+
+    const series = chart.addCandlestickSeries({
+      upColor: '#10b981',
+      downColor: '#ef4444',
+      borderVisible: false,
+      wickUpColor: '#10b981',
+      wickDownColor: '#ef4444',
+      priceFormat: {
+        type: 'price',
+        precision,
+        minMove,
+      },
+    });
 
     if (sorted.length > 0) {
       series.setData(sorted);
@@ -212,13 +233,14 @@ export function CandleChart({
         });
       }
       if (entryPrice) {
+        const baseTitle = positionSide ? `${positionSide} ENTRY` : 'ENTRY';
         series.createPriceLine({
           price: entryPrice,
           color: positionSide === 'SHORT' ? '#fb7185' : '#38bdf8',
           lineWidth: 1,
           lineStyle: 2,
           axisLabelVisible: true,
-          title: positionSide ? `${positionSide} ENTRY` : 'ENTRY',
+          title: positionStrategyLabel ? `${baseTitle} · ${positionStrategyLabel}` : baseTitle,
         });
       }
       if (stopLossPrice) {
@@ -269,7 +291,7 @@ export function CandleChart({
       ro.disconnect();
       chart.remove();
     };
-  }, [candles, positionSide, entryPrice, stopLossPrice, stopKind, trailActivatePrice, takeProfitPrice, supportZoneLow, supportZoneHigh, breakevenLocked, smcZoneLow, smcZoneHigh, smcSweepLow, smcBias]);
+  }, [candles, positionSide, positionStrategyLabel, entryPrice, stopLossPrice, stopKind, trailActivatePrice, takeProfitPrice, supportZoneLow, supportZoneHigh, breakevenLocked, smcZoneLow, smcZoneHigh, smcSweepLow, smcBias]);
 
   return <div ref={containerRef} className="candle-chart-host" />;
 }

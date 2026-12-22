@@ -21,54 +21,85 @@ const llmCache = new Map<string, EnrichedResult>();
 
 const RSS_FEEDS = [
   {
-    name: 'Yahoo Finance',
-    url: 'https://finance.yahoo.com/news/rssindex',
+    name: 'Cointelegraph',
+    url: 'https://cointelegraph.com/rss',
   },
   {
-    name: 'CNBC Markets',
-    url: 'https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664',
+    name: 'Decrypt',
+    url: 'https://decrypt.co/feed',
   },
   {
-    name: 'CoinDesk',
-    url: 'https://www.coindesk.com/arc/outboundfeeds/rss/',
+    name: 'The Block',
+    url: 'https://www.theblock.co/rss.xml',
   },
   {
-    name: 'Google News AI & Tech',
-    url: 'https://news.google.com/rss/search?q=(NVDA+OR+AVGO+OR+AMD+OR+TSMC+OR+AAPL+OR+MSFT+OR+TSLA+OR+META+OR+PLTR+OR+LLY+OR+SMCI+OR+Micron+OR+ASML)+when:1d&hl=en-US&gl=US&ceid=US:en',
+    name: 'Google News Crypto Alts',
+    url: 'https://news.google.com/rss/search?q=(Solana+OR+XRP+OR+Dogecoin+OR+Cardano+OR+Chainlink+OR+Avalanche+OR+Sui+OR+Aave+OR+Uniswap+OR+Binance+OR+Arbitrum+OR+Bittensor+OR+Ethena)+crypto+when:1d&hl=en-US&gl=US&ceid=US:en',
   },
   {
-    name: 'Google News Crypto & Macro',
-    url: 'https://news.google.com/rss/search?q=(Bitcoin+OR+Ethereum+OR+Solana+OR+XRP+OR+Coinbase+OR+MicroStrategy+OR+Fed+OR+CPI+OR+tariff+OR+gold+OR+semiconductor+OR+ETF)+when:1d&hl=en-US&gl=US&ceid=US:en',
+    name: 'Google News Crypto Reg & Macro',
+    url: 'https://news.google.com/rss/search?q=(crypto+OR+bitcoin+OR+ethereum+OR+defi)+(SEC+OR+ETF+OR+hack+OR+exploit+OR+liquidation+OR+FOMC+OR+CPI+OR+Fed)+when:1d&hl=en-US&gl=US&ceid=US:en',
   },
 ];
 
 const BULLISH_CATALYSTS: Array<{ pattern: RegExp; weight: number; tag: string }> = [
-  { pattern: /\b(beats?|topped|exceeds?|blowout)\b[^.]{0,30}\b(earnings|estimates|revenue|eps)\b/i, weight: 38, tag: 'Earnings Beat' },
-  { pattern: /\b(raises?|lifts?|boosts?)\b[^.]{0,24}\b(guidance|outlook|forecast|price target)\b/i, weight: 34, tag: 'Guidance Raised' },
-  { pattern: /\b(upgrade[ds]?|outperform|overweight|buy rating|price target raised)\b/i, weight: 28, tag: 'Analyst Upgrade' },
-  { pattern: /\b(etf approv|spot etf|inflows?|record inflows?|institutional)\b/i, weight: 32, tag: 'Institutional Inflow' },
-  { pattern: /\b(partnership|deal with|contract|acquires?|acquisition|breakthrough|launches?)\b/i, weight: 24, tag: 'Major Catalyst' },
-  { pattern: /\b(rate cut|dovish|cooling inflation|soft landing|stimulus)\b/i, weight: 26, tag: 'Macro Tailwind' },
+  { pattern: /\b(etf approv|spot etf|record inflows?|net inflows?|institutional (inflow|adoption|buy))\b/i, weight: 34, tag: 'ETF / Institutional' },
+  { pattern: /\b(binance|coinbase|upbit|kraken)\b[^.]{0,30}\b(lists?|listing|launches?)\b/i, weight: 32, tag: 'Exchange Listing' },
+  { pattern: /\b(mainnet|hard fork|network upgrade|v2 launch|v3 launch|v4 launch|staking launch)\b/i, weight: 26, tag: 'Protocol Upgrade' },
+  { pattern: /\b(token burn|buyback|fee switch|treasury buy|accumulat(ion|es|ing))\b/i, weight: 24, tag: 'Supply Catalyst' },
+  { pattern: /\b(partnership|integrat(es|ion)|deal with|acquires?|acquisition|launches?|record tvl)\b/i, weight: 22, tag: 'Major Catalyst' },
+  { pattern: /\b(rate cut|dovish|cooling inflation|soft landing|stimulus|sec drops?|case dismissed)\b/i, weight: 28, tag: 'Macro / Reg Tailwind' },
   { pattern: /\b(surge[ds]?|soar[ds]?|rally|rallies|jumps?|breakout|all-time high|record high)\b/i, weight: 20, tag: 'Momentum Surge' },
-  { pattern: /\b(buyback|repurchase|dividend hike|stock split)\b/i, weight: 22, tag: 'Shareholder Return' },
-  { pattern: /\b(ai boom|ai demand|data center|gpu demand)\b/i, weight: 18, tag: 'AI Demand' },
+  { pattern: /\b(inflows?|whale[s]? buy|short squeeze)\b/i, weight: 18, tag: 'Flow Momentum' },
 ];
 
 const BEARISH_CATALYSTS: Array<{ pattern: RegExp; weight: number; tag: string }> = [
-  { pattern: /\b(miss(es|ed)?|falls short|disappoints?)\b[^.]{0,30}\b(earnings|estimates|revenue|eps)\b/i, weight: -38, tag: 'Earnings Miss' },
-  { pattern: /\b(cuts?|lowers?|slashes?)\b[^.]{0,24}\b(guidance|outlook|forecast|price target)\b/i, weight: -35, tag: 'Guidance Cut' },
-  { pattern: /\b(downgrade[ds]?|underperform|underweight|sell rating)\b/i, weight: -28, tag: 'Analyst Downgrade' },
-  { pattern: /\b(sec lawsuit|sec probe|indict|fraud|hack(ed)?|exploit|bankrupt|insolven)\b/i, weight: -45, tag: 'Regulatory / Security Risk' },
-  { pattern: /\b(tariff|sanction|export ban|export curb|antitrust|probe|investigation)\b/i, weight: -28, tag: 'Policy Headwind' },
+  { pattern: /\b(hack(ed|s)?|exploit(ed)?|drain(ed)?|rug.?pull|depeg(ged)?|breach(ed)?)\b/i, weight: -48, tag: 'Security / Exploit' },
+  { pattern: /\b(sec lawsuit|sec sues|wells notice|indict(ed|ment)?|fraud|bankrupt|insolven|ponzi)\b/i, weight: -44, tag: 'Regulatory / Legal' },
+  { pattern: /\b(delist(ed|s|ing)?|halts? withdrawals?|suspends? withdrawals?|freezes?)\b/i, weight: -40, tag: 'Exchange / Liquidity Risk' },
+  { pattern: /\b(token unlock|massive unlock|whale[s]? dump|foundation sells?|mt\.?\s*gox)\b/i, weight: -26, tag: 'Supply Overhang' },
+  { pattern: /\b(tariff|sanction|ban(s|ned)?|crackdown|probe|investigation)\b/i, weight: -28, tag: 'Policy Headwind' },
   { pattern: /\b(plunge[ds]?|tumble[ds]?|crash(es|ed)?|slump[ds]?|sell-off|selloff|drops?)\b/i, weight: -22, tag: 'Selloff Pressure' },
-  { pattern: /\b(hawkish|fed hike[ds]?|rate hike[ds]?|interest rate hike|hot inflation|recession|layoffs?|recall)\b/i, weight: -26, tag: 'Macro / Ops Risk' },
-  { pattern: /\b(outflows?|liquidat(ion|ed))\b/i, weight: -22, tag: 'Capital Outflow' },
+  { pattern: /\b(hawkish|fed hike[ds]?|rate hike[ds]?|interest rate hike|hot inflation|recession)\b/i, weight: -26, tag: 'Macro Headwind' },
+  { pattern: /\b(outflows?|exodus|liquidat(ion|ed|ions))\b/i, weight: -24, tag: 'Capital Outflow' },
 ];
+
+/** Short tickers that collide with common English prose and MUST match uppercase explicitly. */
+const AMBIGUOUS_SHORT_TICKERS = new Set([
+  'dot',
+  'link',
+  'apt',
+  'op',
+  'near',
+  'sol',
+  'uni',
+  'arb',
+  'fil',
+  'ada',
+  'tao',
+  'ena',
+  'sei',
+  'sui',
+  'ton',
+  'atom',
+  'one',
+  'flow',
+  'sand',
+  'mana',
+  'cake',
+  'rose',
+  'rune',
+]);
+
+/** Common English words used as project names that require explicit crypto context. */
+const AMBIGUOUS_PROJECT_WORDS: Record<string, RegExp> = {
+  optimism: /\boptimism\s+(?:network|token|chain|l2|layer|rollup|foundation|superchain|price|coin|crypto|protocol)\b|\b(?:op\s+stack|superchain)\b/i,
+  stellar: /\bstellar\s+(?:lumens|network|foundation|blockchain|xlm|crypto|coin|token|price|protocol|development)\b/i,
+};
 
 function stripXml(input: string): string {
   return input
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/<[^>]+>/g, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -76,6 +107,8 @@ function stripXml(input: string): string {
     .replace(/&apos;/g, "'")
     .replace(/&#39;/g, "'")
     .replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)))
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -86,19 +119,37 @@ function extractTag(block: string, tag: string): string {
   return match ? stripXml(match[1]) : '';
 }
 
-function matchSymbols(text: string): string[] {
+export function matchSymbols(text: string): string[] {
   const lower = text.toLowerCase();
   const matched = new Set<string>();
 
   for (const item of WATCHLIST) {
     for (const kw of item.keywords) {
+      const kwLower = kw.toLowerCase();
+      const contextRegex = AMBIGUOUS_PROJECT_WORDS[kwLower];
+      if (contextRegex) {
+        if (contextRegex.test(text)) {
+          matched.add(item.symbol);
+          break;
+        }
+        continue;
+      }
+      if (AMBIGUOUS_SHORT_TICKERS.has(kwLower)) {
+        const upperEsc = kw.toUpperCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const strictTicker = new RegExp(`(?:\\$|\\b)${upperEsc}\\b`);
+        if (strictTicker.test(text)) {
+          matched.add(item.symbol);
+          break;
+        }
+        continue;
+      }
       if (kw.length <= 4) {
         const boundary = new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
         if (boundary.test(text)) {
           matched.add(item.symbol);
           break;
         }
-      } else if (lower.includes(kw.toLowerCase())) {
+      } else if (lower.includes(kwLower)) {
         matched.add(item.symbol);
         break;
       }
@@ -106,7 +157,7 @@ function matchSymbols(text: string): string[] {
   }
 
   // Broad crypto headlines map to BTC-USD & ETH-USD
-  if (matched.size === 0 && /\b(crypto|cryptocurrency|digital assets|altcoin)\b/i.test(text)) {
+  if (matched.size === 0 && /\b(crypto|cryptocurrency|digital assets|altcoin|defi)\b/i.test(text)) {
     matched.add('BTC-USD');
     matched.add('ETH-USD');
   }
@@ -148,7 +199,7 @@ async function fetchRssFeed(feed: { name: string; url: string }): Promise<NewsIt
   try {
     const res = await fetch(feed.url, {
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/rss+xml, application/xml, text/xml' },
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(2200),
     });
     if (!res.ok) return [];
     const xml = await res.text();
@@ -165,7 +216,7 @@ async function fetchRssFeed(feed: { name: string; url: string }): Promise<NewsIt
       const symbols = matchSymbols(`${title} ${description}`);
       const scored = scoreHeadline(title, description);
       const hasIndirectMarketCue =
-        /\b(blackrock|jensen|blackwell|glp-1|weight.?loss|semiconductor|chipmaker|data center|ai chip|spot etf|fed|fomc|cpi|tariff|opec|crude|gold|bitcoin|ethereum|solana)\b/i.test(
+        /\b(bitcoin|ethereum|solana|crypto|cryptocurrency|altcoin|defi|stablecoin|binance|coinbase|blackrock|spot etf|sec|cftc|fed|fomc|cpi|powell|tariff|liquidation|hack|exploit|whale|staking|layer.?2|rollup)\b/i.test(
           `${title} ${description}`
         );
       if (symbols.length === 0 && !hasIndirectMarketCue && Math.abs(scored.impactScore) < 20) {
@@ -292,7 +343,7 @@ async function maybeEnrichWithLLM(items: NewsItem[]): Promise<NewsItem[]> {
 
   if (uncached.length > 0) {
     const validTickers = WATCHLIST.map((w) => w.symbol).join(',');
-    const prompt = `You are a quantitative financial news analyst. Score each headline for short-term tradable impact (-100 very bearish to +100 very bullish, 0 neutral). Also identify any indirect ticker references in "extraSymbols" ONLY from this valid watchlist: [${validTickers}] (e.g., "Jensen Huang Blackwell demand" -> ["NVDA"], "BlackRock spot Bitcoin ETF" -> ["BTC-USD"], "Eli Lilly GLP-1" -> ["LLY"]). Return ONLY a JSON array of objects: [{"id":"...","impactScore":number,"sentiment":"bullish"|"bearish"|"neutral","catalysts":["short tag"],"extraSymbols":["TICKER"]}].\n\nHeadlines:\n${JSON.stringify(
+    const prompt = `You are a quantitative crypto news analyst. Score each headline for short-term tradable impact (-100 very bearish to +100 very bullish, 0 neutral). Also identify any indirect crypto ticker references in "extraSymbols" ONLY from this valid watchlist: [${validTickers}] (e.g., "BlackRock spot Bitcoin ETF record inflows" -> ["BTC-USD"], "Vitalik proposes Ethereum scaling upgrade" -> ["ETH-USD"], "Solana DEX volume hits record" -> ["SOL-USD", "JUP-USD"]). Return ONLY a JSON array of objects: [{"id":"...","impactScore":number,"sentiment":"bullish"|"bearish"|"neutral","catalysts":["short tag"],"extraSymbols":["TICKER"]}].\n\nHeadlines:\n${JSON.stringify(
       uncached.map((i) => ({ id: i.id, title: i.title, symbols: i.symbols }))
     )}`;
 

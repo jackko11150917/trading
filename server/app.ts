@@ -6,7 +6,7 @@ import express from 'express';
 import type { StrategyTimeframe } from '../shared/types.js';
 import { TradingEngine } from './engine.js';
 import { getCandlesForSymbol } from './marketFeed.js';
-import { isCloudStorageEnabled } from './storage.js';
+import { acquireLock, isCloudStorageEnabled, releaseLock } from './storage.js';
 
 export function createApp(engine: TradingEngine) {
   const app = express();
@@ -20,9 +20,18 @@ export function createApp(engine: TradingEngine) {
     const st = engine.getState();
     const lastTs = st.lastCycleAt ? new Date(st.lastCycleAt).getTime() : 0;
     const isStale = !lastTs || Date.now() - lastTs > 5 * 60 * 1000;
-    // On Vercel serverless, auto-refresh if empty or >5 min stale while running
+    // On Vercel serverless, auto-refresh via fast live scan only — never block GET /api/state with heavy backtests
     if (isServerless && (st.markets.length === 0 || (st.running && isStale))) {
-      await engine.runCronTick();
+      const lockToken = await acquireLock(30);
+      if (lockToken) {
+        try {
+          await engine.syncFromStorage();
+          await engine.runCycle(false);
+          await engine.persistNow();
+        } finally {
+          await releaseLock(lockToken);
+        }
+      }
     }
     res.json(engine.getState());
   });

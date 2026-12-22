@@ -45,6 +45,7 @@ const ER_MIN = 0.45;
 const VOL_MULT = 1.5;
 
 const MIN_ATR_PCT = 0.007;
+const MAX_ATR_PCT = 0.035; // Parabolic exhaustion cap: filters climax blow-offs (>3.5% 1H ATR)
 const STOP_ATR = 2.8;
 const TRAIL_ATR = 2.3;
 const TRAIL_ACT_ATR = 1.8;
@@ -85,17 +86,28 @@ export interface CrossSectionalMatrix {
 export function buildCryptoMatrix(
   seriesBySymbol: Array<{ symbol: string; c1h: Candle[] }>
 ): CrossSectionalMatrix | null {
-  const bench = seriesBySymbol.find((x) => x.symbol === 'BTC-USD') ?? seriesBySymbol[0];
-  if (!bench || bench.c1h.length < 260) return null;
+  const btc = seriesBySymbol.find((x) => x.symbol === 'BTC-USD');
+  const hasBtcBench = Boolean(btc && btc.c1h.length >= 260);
+  // Use BTC-USD timeline when available; otherwise fall back to longest valid series ONLY for alignment (never as OLS beta benchmark!)
+  let timeRef = hasBtcBench ? btc! : null;
+  if (!timeRef) {
+    for (const s of seriesBySymbol) {
+      if (s.c1h.length >= 260 && (!timeRef || s.c1h.length > timeRef.c1h.length)) {
+        timeRef = s;
+      }
+    }
+  }
+  if (!timeRef || timeRef.c1h.length < 260) return null;
 
-  const times = bench.c1h.map((c) => c.time);
+  const times = timeRef.c1h.map((c) => c.time);
   const T = times.length;
   const N = seriesBySymbol.length;
   const timeToIdx = new Map<number, number>();
   for (let i = 0; i < T; i++) timeToIdx.set(times[i], i);
 
   const symbols = seriesBySymbol.map((x) => x.symbol);
-  const benchIdx = symbols.indexOf(bench.symbol);
+  // Explicit -1 sentinel when BTC-USD is missing so XS_ALPHA never silently regresses against a random altcoin
+  const benchIdx = hasBtcBench ? symbols.indexOf('BTC-USD') : -1;
 
   const O = Array.from({ length: N }, () => new Float64Array(T).fill(NaN));
   const H = Array.from({ length: N }, () => new Float64Array(T).fill(NaN));
@@ -202,44 +214,46 @@ export function buildCryptoMatrix(
   }
 
   // Rolling causal 168h OLS beta vs BTC-USD (updated every 12h + final bar for live parity)
-  const rB = new Float64Array(T).fill(NaN);
-  for (let t = 1; t < T; t++) {
-    if (C[benchIdx][t - 1] > 0) rB[t] = C[benchIdx][t] / C[benchIdx][t - 1] - 1;
-  }
-  for (let s = 0; s < N; s++) {
-    if (s === benchIdx) continue;
-    const rS = new Float64Array(T).fill(NaN);
+  if (benchIdx >= 0) {
+    const rB = new Float64Array(T).fill(NaN);
     for (let t = 1; t < T; t++) {
-      if (Number.isFinite(C[s][t]) && Number.isFinite(C[s][t - 1]) && C[s][t - 1] > 0) {
-        rS[t] = C[s][t] / C[s][t - 1] - 1;
-      }
+      if (C[benchIdx][t - 1] > 0) rB[t] = C[benchIdx][t] / C[benchIdx][t - 1] - 1;
     }
-    let lastBeta = 1.0;
-    for (let t = BETA_WIN + 2; t < T; t++) {
-      if (t % 12 === 0 || t === T - 1) {
-        let sb = 0;
-        let ss = 0;
-        let sbb = 0;
-        let sbs = 0;
-        let cnt = 0;
-        for (let k = t - BETA_WIN + 1; k <= t; k++) {
-          const rb = rB[k];
-          const rs = rS[k];
-          if (Number.isFinite(rb) && Number.isFinite(rs)) {
-            sb += rb;
-            ss += rs;
-            sbb += rb * rb;
-            sbs += rb * rs;
-            cnt++;
+    for (let s = 0; s < N; s++) {
+      if (s === benchIdx) continue;
+      const rS = new Float64Array(T).fill(NaN);
+      for (let t = 1; t < T; t++) {
+        if (Number.isFinite(C[s][t]) && Number.isFinite(C[s][t - 1]) && C[s][t - 1] > 0) {
+          rS[t] = C[s][t] / C[s][t - 1] - 1;
+        }
+      }
+      let lastBeta = 1.0;
+      for (let t = BETA_WIN + 2; t < T; t++) {
+        if (t % 12 === 0 || t === T - 1) {
+          let sb = 0;
+          let ss = 0;
+          let sbb = 0;
+          let sbs = 0;
+          let cnt = 0;
+          for (let k = t - BETA_WIN + 1; k <= t; k++) {
+            const rb = rB[k];
+            const rs = rS[k];
+            if (Number.isFinite(rb) && Number.isFinite(rs)) {
+              sb += rb;
+              ss += rs;
+              sbb += rb * rb;
+              sbs += rb * rs;
+              cnt++;
+            }
+          }
+          if (cnt >= Math.floor(BETA_WIN * 0.7)) {
+            const vB = sbb - (sb * sb) / cnt;
+            const cov = sbs - (sb * ss) / cnt;
+            lastBeta = vB > 1e-10 ? Math.max(0.2, Math.min(3.0, cov / vB)) : 1.0;
           }
         }
-        if (cnt >= Math.floor(BETA_WIN * 0.7)) {
-          const vB = sbb - (sb * sb) / cnt;
-          const cov = sbs - (sb * ss) / cnt;
-          lastBeta = vB > 1e-10 ? Math.max(0.2, Math.min(3.0, cov / vB)) : 1.0;
-        }
+        beta168[s][t] = lastBeta;
       }
-      beta168[s][t] = lastBeta;
     }
   }
 
@@ -262,7 +276,8 @@ export interface XsBarCandidate {
 
 export function evaluateXsBar(
   md: CrossSectionalMatrix,
-  t: number
+  t: number,
+  buildSnapshots = true
 ): {
   breadth50: number;
   flowCandidates: XsBarCandidate[];
@@ -278,10 +293,15 @@ export function evaluateXsBar(
   const alphaCandidates: XsBarCandidate[] = [];
   const snapshots = new Map<string, CrossSectionalSnapshot>();
 
-  const zFMap = new Float64Array(md.N).fill(0);
-  const zRMap = new Float64Array(md.N).fill(0);
-  const compMap = new Float64Array(md.N).fill(0);
-  const zAMap = new Float64Array(md.N).fill(0);
+  // Fast exit during backtest when breadth is in neutral deadband and UI snapshots aren't needed
+  if (!buildSnapshots && !allowL && !allowS) {
+    return { breadth50, flowCandidates, alphaCandidates, snapshots };
+  }
+
+  const zFMap = buildSnapshots ? new Float64Array(md.N).fill(0) : null;
+  const zRMap = buildSnapshots ? new Float64Array(md.N).fill(0) : null;
+  const compMap = buildSnapshots ? new Float64Array(md.N).fill(0) : null;
+  const zAMap = buildSnapshots ? new Float64Array(md.N).fill(0) : null;
 
   // 1. XS_FLOW cross-sectional MAD Z-scores
   if (t >= RS_LB) {
@@ -304,13 +324,14 @@ export function evaluateXsBar(
         const zF = (x.f - medF) / madF;
         const zR = (x.rs - medR) / madR;
         const comp = 0.5 * (zF + zR);
-        zFMap[x.s] = zF;
-        zRMap[x.s] = zR;
-        compMap[x.s] = comp;
+        if (zFMap) zFMap[x.s] = zF;
+        if (zRMap) zRMap[x.s] = zR;
+        if (compMap) compMap[x.s] = comp;
 
         const c = md.C[x.s][t];
         const atr = md.ATR14[x.s][t];
-        if (atr / c < MIN_ATR_PCT) continue;
+        const atrPct = atr / c;
+        if (atrPct < MIN_ATR_PCT || atrPct > MAX_ATR_PCT) continue;
 
         if (allowL && comp >= COMP_Z && zF > FLOW_Z_MIN && zR > RS_Z_MIN) {
           flowCandidates.push({
@@ -324,7 +345,9 @@ export function evaluateXsBar(
             trailActivatePrice: c + TRAIL_ACT_ATR * atr,
             maxHoldHours: MAX_HOLD_HOURS,
             score: comp,
-            thesis: `AI 截面資金流 LONG（綜合 +${comp.toFixed(2)}σ · 資金流 +${zF.toFixed(1)}σ · 7D強弱 +${zR.toFixed(1)}σ · 廣度 ${brPct}% · 36h 限時）`,
+            thesis: buildSnapshots
+              ? `AI 截面資金流 LONG（綜合 +${comp.toFixed(2)}σ · 資金流 +${zF.toFixed(1)}σ · 7D強弱 +${zR.toFixed(1)}σ · 廣度 ${brPct}% · 36h 限時）`
+              : '',
           });
         } else if (allowS && comp <= -COMP_Z && zF < -FLOW_Z_MIN && zR < -RS_Z_MIN) {
           flowCandidates.push({
@@ -338,15 +361,17 @@ export function evaluateXsBar(
             trailActivatePrice: c - TRAIL_ACT_ATR * atr,
             maxHoldHours: MAX_HOLD_HOURS,
             score: -comp,
-            thesis: `AI 截面資金流 SHORT（綜合 ${comp.toFixed(2)}σ · 資金流 ${zF.toFixed(1)}σ · 7D強弱 ${zR.toFixed(1)}σ · 廣度 ${brPct}% · 36h 限時）`,
+            thesis: buildSnapshots
+              ? `AI 截面資金流 SHORT（綜合 ${comp.toFixed(2)}σ · 資金流 ${zF.toFixed(1)}σ · 7D強弱 ${zR.toFixed(1)}σ · 廣度 ${brPct}% · 36h 限時）`
+              : '',
           });
         }
       }
     }
   }
 
-  // 2. XS_ALPHA cross-sectional beta-neutral MAD Z-scores
-  if (t >= ALPHA_LB) {
+  // 2. XS_ALPHA cross-sectional beta-neutral MAD Z-scores (strictly requires explicit BTC-USD benchmark)
+  if (t >= ALPHA_LB && md.benchIdx >= 0) {
     const b = md.benchIdx;
     const rB = md.C[b][t] / md.C[b][t - ALPHA_LB] - 1;
     if (Number.isFinite(rB)) {
@@ -367,7 +392,7 @@ export function evaluateXsBar(
 
         for (const x of items) {
           const z = (x.a - med) / mad;
-          zAMap[x.s] = z;
+          if (zAMap) zAMap[x.s] = z;
 
           const s = x.s;
           const c = md.C[s][t];
@@ -376,10 +401,9 @@ export function evaluateXsBar(
           const vma = md.VMA20[s][t];
           const atr = md.ATR14[s][t];
           const er = md.er24[s][t];
-          if (!(atr / c >= MIN_ATR_PCT) || !(vma > 0) || v < VOL_MULT * vma || er < ER_MIN) continue;
+          const atrPct = atr / c;
+          if (!(atrPct >= MIN_ATR_PCT) || atrPct > MAX_ATR_PCT || !(vma > 0) || v < VOL_MULT * vma || er < ER_MIN) continue;
 
-          const volX = (v / vma).toFixed(1);
-          const betaStr = md.beta168[s][t].toFixed(2);
           if (allowL && z >= ALPHA_Z_MIN && c > o) {
             alphaCandidates.push({
               s,
@@ -392,7 +416,9 @@ export function evaluateXsBar(
               trailActivatePrice: c + TRAIL_ACT_ATR * atr,
               maxHoldHours: MAX_HOLD_HOURS,
               score: z * er,
-              thesis: `Beta 中性 Alpha LONG（β=${betaStr} · 殘差 +${z.toFixed(2)}σ · ER24 ${er.toFixed(2)} · ${volX}x 量 · 廣度 ${brPct}%）`,
+              thesis: buildSnapshots
+                ? `Beta 中性 Alpha LONG（β=${md.beta168[s][t].toFixed(2)} · 殘差 +${z.toFixed(2)}σ · ER24 ${er.toFixed(2)} · ${(v / vma).toFixed(1)}x 量 · 廣度 ${brPct}%）`
+                : '',
             });
           } else if (allowS && z <= -ALPHA_Z_MIN && c < o) {
             alphaCandidates.push({
@@ -406,7 +432,9 @@ export function evaluateXsBar(
               trailActivatePrice: c - TRAIL_ACT_ATR * atr,
               maxHoldHours: MAX_HOLD_HOURS,
               score: -z * er,
-              thesis: `Beta 中性 Alpha SHORT（β=${betaStr} · 殘差 ${z.toFixed(2)}σ · ER24 ${er.toFixed(2)} · ${volX}x 量 · 廣度 ${brPct}%）`,
+              thesis: buildSnapshots
+                ? `Beta 中性 Alpha SHORT（β=${md.beta168[s][t].toFixed(2)} · 殘差 ${z.toFixed(2)}σ · ER24 ${er.toFixed(2)} · ${(v / vma).toFixed(1)}x 量 · 廣度 ${brPct}%）`
+                : '',
             });
           }
         }
@@ -414,18 +442,23 @@ export function evaluateXsBar(
     }
   }
 
-  // Build diagnostic snapshot for every coin
+  if (!buildSnapshots) {
+    return { breadth50, flowCandidates, alphaCandidates, snapshots };
+  }
+
+  // Build diagnostic snapshot for every coin (live UI path only)
   const flowBySym = new Map(flowCandidates.map((c) => [c.symbol, c]));
   const alphaBySym = new Map(alphaCandidates.map((c) => [c.symbol, c]));
+  const altCount = Math.max(0, md.N - 1);
 
   for (let s = 0; s < md.N; s++) {
     const sym = md.symbols[s];
     const fc = flowBySym.get(sym);
     const ac = alphaBySym.get(sym);
-    const comp = compMap[s];
-    const zF = zFMap[s];
-    const zR = zRMap[s];
-    const zA = zAMap[s];
+    const comp = compMap![s];
+    const zF = zFMap![s];
+    const zR = zRMap![s];
+    const zA = zAMap![s];
     const beta = md.beta168[s][t];
     const er = md.er24[s][t];
 
@@ -437,9 +470,11 @@ export function evaluateXsBar(
 
     const alphaDetail = ac
       ? ac.thesis
-      : s === md.benchIdx
-        ? 'BTC 為 Beta 基準資產（計算 39 隻山寨幣殘差用）'
-        : `殘差 Alpha ${zA >= 0 ? '+' : ''}${zA.toFixed(2)}σ（需 ≥±1.8σ）· β=${beta.toFixed(2)} · ER24=${er.toFixed(2)}`;
+      : md.benchIdx < 0
+        ? 'BTC-USD 基準數據暫缺，暫停計算去 Beta Alpha'
+        : s === md.benchIdx
+          ? `BTC 為 Beta 基準資產（計算 ${altCount} 隻山寨幣殘差用）`
+          : `殘差 Alpha ${zA >= 0 ? '+' : ''}${zA.toFixed(2)}σ（需 ≥±1.8σ）· β=${beta.toFixed(2)} · ER24=${er.toFixed(2)}`;
 
     snapshots.set(sym, {
       breadth50: Number(breadth50.toFixed(3)),
@@ -462,6 +497,27 @@ export function evaluateXsBar(
   return { breadth50, flowCandidates, alphaCandidates, snapshots };
 }
 
+export interface XsPrecomputed {
+  flowByT: XsBarCandidate[][];
+  alphaByT: XsBarCandidate[][];
+}
+
+/**
+ * Single-pass precompute of XS_FLOW & XS_ALPHA candidates across [startT, md.T - 1]
+ * without building unused UI snapshot maps/strings (~8.8x faster backtests).
+ */
+export function precomputeXsCandidates(md: CrossSectionalMatrix, startT = 0): XsPrecomputed {
+  const flowByT: XsBarCandidate[][] = new Array(md.T);
+  const alphaByT: XsBarCandidate[][] = new Array(md.T);
+  const from = Math.max(RS_LB, startT);
+  for (let t = from; t < md.T; t++) {
+    const res = evaluateXsBar(md, t, false);
+    if (res.flowCandidates.length > 0) flowByT[t] = res.flowCandidates;
+    if (res.alphaCandidates.length > 0) alphaByT[t] = res.alphaCandidates;
+  }
+  return { flowByT, alphaByT };
+}
+
 export interface LiveCrossSectionalResult {
   breadth50: number;
   signalBarTime: number;
@@ -477,8 +533,27 @@ export function evaluateCrossSectionalLive(
 ): LiveCrossSectionalResult | null {
   const md = buildCryptoMatrix(closed1hBySymbol);
   if (!md || md.T < ALPHA_LB + 5) return null;
-  const t = md.T - 1;
-  const evalRes = evaluateXsBar(md, t);
+
+  const minCoverage = Math.max(MIN_VALID_COINS, Math.ceil(md.N * 0.8));
+  const countValidAt = (idx: number) => {
+    let cnt = 0;
+    for (let s = 0; s < md.N; s++) {
+      if (Number.isFinite(md.C[s][idx]) && md.C[s][idx] > 0) cnt++;
+    }
+    return cnt;
+  };
+
+  let t = md.T - 1;
+  if (countValidAt(t) < minCoverage) {
+    // Guard against hour-rollover skew where BTC closed slightly ahead of the rest of the universe
+    if (t - 1 >= ALPHA_LB + 5 && countValidAt(t - 1) >= minCoverage) {
+      t = t - 1;
+    } else {
+      return null;
+    }
+  }
+
+  const evalRes = evaluateXsBar(md, t, true);
   const signals: Array<{ symbol: string; signal: EntrySignal; score: number }> = [];
 
   for (const c of [...evalRes.flowCandidates, ...evalRes.alphaCandidates]) {
@@ -559,7 +634,8 @@ export function runCrossSectionalBacktest(
   cfg: RiskConfig,
   capital: number,
   range: BacktestRange,
-  mode: 'independent' | 'portfolio'
+  mode: 'independent' | 'portfolio',
+  precomputed?: XsPrecomputed
 ): { trades: XsBacktestTrade[]; from: number; to: number; maxConcurrent: number; skippedSignals: number } {
   const rangeDays = range === '6m' ? 180 : range === '1y' ? 365 : 730;
   const periodEnd = md.times[md.T - 1];
@@ -764,8 +840,13 @@ export function runCrossSectionalBacktest(
 
     // 3. Evaluate strictly closed bar t for entry at t+1 OPEN
     if (t < tEnd) {
-      const res = evaluateXsBar(md, t);
-      pending = strategy === 'XS_FLOW' ? res.flowCandidates : res.alphaCandidates;
+      if (precomputed) {
+        const list = strategy === 'XS_FLOW' ? precomputed.flowByT[t] : precomputed.alphaByT[t];
+        pending = list ? [...list] : [];
+      } else {
+        const res = evaluateXsBar(md, t, false);
+        pending = strategy === 'XS_FLOW' ? res.flowCandidates : res.alphaCandidates;
+      }
     }
   }
 

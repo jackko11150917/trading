@@ -298,8 +298,13 @@ export async function fetchYahoo(
 async function getHigherTimeframeCandles(item: WatchlistItem, tf: '1h' | '1d'): Promise<Candle[]> {
   const cache = tf === '1d' ? candleCache1d : candleCache1h;
   const ttlMs = tf === '1d' ? 10 * 60_000 : 3 * 60_000;
+  const barMs = tf === '1d' ? 86_400_000 : 3_600_000;
+  const nowMs = Date.now();
   const cached = cache.get(item.symbol);
-  if (cached && Date.now() - cached.fetchedAt < ttlMs && cached.candles.length > 0) {
+  // Strictly invalidate cache whenever a UTC 1H/1D candle-close boundary has been crossed
+  const sameBarBucket =
+    cached !== undefined && Math.floor(cached.fetchedAt / barMs) === Math.floor(nowMs / barMs);
+  if (cached && sameBarBucket && nowMs - cached.fetchedAt < ttlMs && cached.candles.length > 0) {
     return cached.candles;
   }
 
@@ -429,7 +434,7 @@ export async function mapWithConcurrency<T, R>(
 }
 
 export async function fetchAllMarkets(minSurgeScore = 62): Promise<MarketSnapshot[]> {
-  const results = await mapWithConcurrency(WATCHLIST, 16, (item) =>
+  const results = await mapWithConcurrency(WATCHLIST, 24, (item) =>
     fetchOneMarket(item, minSurgeScore)
   );
   return results.filter((m): m is MarketSnapshot => m !== null);

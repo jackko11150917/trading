@@ -237,6 +237,7 @@ export interface Position {
   unrealizedPnl: number;
   unrealizedPnlPct: number;
   openedAt: string;
+  lastProcessedBarTime?: number;
   thesis: string;
   catalystHeadline?: string;
 }
@@ -269,6 +270,7 @@ export interface TradeExecution {
   realizedPnlPct?: number;
   initialRiskUsd?: number;
   rMultiple?: number;
+  holdMinutes?: number;
   timestamp: string;
   thesis: string;
   brokerMode: BrokerMode;
@@ -329,6 +331,21 @@ export interface StrategyBacktestStats {
   skippedSignals?: number;
 }
 
+export interface CombinedPortfolioStats {
+  trades: number;
+  tradesPerDay: number;
+  winRate: number;
+  profitFactor: number;
+  netPnl: number;
+  netPnlPct: number;
+  maxDrawdownPct: number;
+  returnToDd: number;
+  avgHoldHours: number;
+  oosProfitFactor: number;
+  oosNetPnlPct: number;
+  totalCapital: number;
+}
+
 export interface BacktestReport {
   status: 'running' | 'done' | 'error';
   range?: BacktestRange;
@@ -337,11 +354,13 @@ export interface BacktestReport {
   periodFrom: string | null;
   periodTo: string | null;
   symbolsTested: number;
+  watchlistCount?: number;
   barsTested: number;
   capitalPerStrategy: number;
   riskPerTradePct: number;
   results: Partial<Record<AutoStrategy, StrategyBacktestStats>>;
   portfolioResults?: Partial<Record<AutoStrategy, StrategyBacktestStats>>;
+  combinedPortfolio?: CombinedPortfolioStats;
   notes: string[];
 }
 

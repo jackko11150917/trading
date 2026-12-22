@@ -5,6 +5,7 @@ import type { DeskState } from '../shared/types.js';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'desk-state-v7.json');
 const REDIS_KEY = 'aegis-desk:state:v7';
+const LOCK_KEY = 'aegis-desk:lock:v7';
 
 function getRedisConfig(): { url: string; token: string } | null {
   let url = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();
@@ -26,6 +27,55 @@ function getRedisConfig(): { url: string; token: string } | null {
 
 export function isCloudStorageEnabled(): boolean {
   return getRedisConfig() !== null;
+}
+
+/**
+ * Distributed Upstash Redis NX lock to prevent concurrent Vercel serverless ticks
+ * from executing overlapping read-modify-write cycles or duplicate backtests.
+ * Returns a lock token on success ('local' when cloud storage is disabled), or null if locked.
+ */
+export async function acquireLock(ttlSec = 55): Promise<string | null> {
+  const redis = getRedisConfig();
+  if (!redis) return 'local';
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const ttl = String(Math.max(5, Math.round(ttlSec)));
+  try {
+    const res = await fetch(redis.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${redis.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['SET', LOCK_KEY, token, 'NX', 'EX', ttl]),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return 'fallback';
+    const json = (await res.json()) as { result?: string | null };
+    return json.result === 'OK' ? token : null;
+  } catch {
+    return 'fallback';
+  }
+}
+
+export async function releaseLock(token: string | null): Promise<void> {
+  if (!token || token === 'local' || token === 'fallback') return;
+  const redis = getRedisConfig();
+  if (!redis) return;
+  try {
+    const lua =
+      "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+    await fetch(redis.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${redis.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['EVAL', lua, '1', LOCK_KEY, token]),
+      signal: AbortSignal.timeout(4000),
+    });
+  } catch {
+    // Non-fatal: lock auto-expires via TTL
+  }
 }
 
 export function loadStateSync(): DeskState | null {

@@ -1,4 +1,5 @@
 import type { Candle, PositionSide } from '../shared/types.js';
+import { roundPrice } from './priceFormat.js';
 
 export function calculateEMA(values: number[], period: number): number {
   if (values.length === 0) return 0;
@@ -231,8 +232,8 @@ export function computeTechnicalSignals(candles: Candle[], change24hPct: number)
 
   return {
     rsi14: Number(rsi14.toFixed(1)),
-    ema9: Number(ema9.toFixed(4)),
-    ema21: Number(ema21.toFixed(4)),
+    ema9: roundPrice(ema9),
+    ema21: roundPrice(ema21),
     volumeRatio,
     momentumScore: Math.max(-100, Math.min(100, Math.round(score))),
     sparkline: closes.slice(-24),

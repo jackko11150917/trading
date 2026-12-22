@@ -67,6 +67,16 @@ function fmtSignedPct(v: number): string {
   return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
 }
 
+function fmtHoldDuration(openedAt?: string): string | null {
+  if (!openedAt) return null;
+  const openedMs = new Date(openedAt).getTime();
+  if (!Number.isFinite(openedMs)) return null;
+  const mins = Math.max(0, Math.round((Date.now() - openedMs) / 60_000));
+  if (mins < 60) return `${mins} 分鐘`;
+  const hrs = mins / 60;
+  return `${hrs.toFixed(1)} 小時`;
+}
+
 export async function sendAlert(
   title: string,
   body: string,
@@ -198,15 +208,20 @@ export function formatExitAlert(params: {
 }): { title: string; body: string; level: AlertLevel } {
   const { pos, strategyLabel, exitPrice, reason, pnl, pnlPct, rMultiple, isPartial } = params;
   const dirLabel = pos.side === 'LONG' ? '做多 LONG' : '做空 SHORT';
-  const reasonLabel = EXIT_REASON_LABELS[reason] ?? reason;
+  const reasonLabel =
+    reason === 'TIME_EXIT' && pos.maxHoldHours
+      ? `${pos.maxHoldHours}h 限時平倉`
+      : EXIT_REASON_LABELS[reason] ?? reason;
   const actionTag = isPartial ? '分批套現' : '平倉通知';
   const rText = rMultiple != null ? ` ｜ ${rMultiple >= 0 ? '+' : ''}${rMultiple.toFixed(2)}R` : '';
+  const holdText = fmtHoldDuration(pos.openedAt);
 
   const lines = [
     `策略：${strategyLabel}`,
     `方向：${dirLabel}`,
     `成交價：$${fmtPrice(exitPrice)}（入場 $${fmtPrice(pos.entryPrice)}）`,
     `盈虧：${fmtSignedUsd(pnl)}（${fmtSignedPct(pnlPct)}${rText}）`,
+    ...(holdText ? [`持倉時間：${holdText}`] : []),
     `原因：${reasonLabel}`,
   ];
 
@@ -244,12 +259,17 @@ export function formatDailySummaryAlert(
     return `• ${b.label}（${status}）：$${b.equity.toFixed(0)}（${fmtSignedPct(b.totalPnlPct)}，持倉 ${b.openPositions}）`;
   });
 
+  const brPct = Math.round((state.marketBreadth50 ?? 0.5) * 100);
+  const btcMacro = state.btcMacroBias ?? 'NEUTRAL';
+  const btcLabel = btcMacro === 'BULL' ? '多頭 BULL' : btcMacro === 'BEAR' ? '空頭 BEAR' : '震盪 NEUTRAL';
+
   const body = [
     `結算日期：${dateLabel}`,
     `總權益：$${state.equity.toFixed(2)}（總盈虧 ${fmtSignedUsd(state.totalPnl)} / ${fmtSignedPct(state.totalPnlPct)}）`,
     `上日盈虧：${fmtSignedPct(state.dailyPnlPct)}`,
     `勝率：${state.winRate.toFixed(1)}%（${state.winCount} 勝 / ${state.lossCount} 負）`,
     `目前持倉數：${state.positions.length} 筆`,
+    `市場狀態：廣度 BR50 ${brPct}% ｜ BTC 1D ${btcLabel}`,
     '',
     '各策略表現：',
     ...bookLines,

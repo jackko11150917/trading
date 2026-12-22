@@ -5,6 +5,7 @@ import type {
   AlertStatus,
   AutoStrategy,
   BacktestRange,
+  Candle,
   DeskState,
   MarketSnapshot,
   NewsItem,
@@ -33,12 +34,23 @@ import { fetchAllMarkets, getCachedCandles } from './marketFeed.js';
 import { fetchLiveNews } from './newsFeed.js';
 import { formatPrice, quantityDecimals, roundPrice } from './priceFormat.js';
 import { analyzeScalp1h, btcMacroRegime } from './scalp.js';
-import { isCloudStorageEnabled, loadStateAsync, loadStateSync, saveStateAsync, saveStateSync } from './storage.js';
+import { analyzeSmc } from './smc.js';
+import {
+  acquireLock,
+  isCloudStorageEnabled,
+  loadStateAsync,
+  loadStateSync,
+  releaseLock,
+  saveStateAsync,
+  saveStateSync,
+} from './storage.js';
 import {
   evaluateStrategy,
   newsShockExit,
   stepExit,
   type EntrySignal,
+  type ExitEvent,
+  type ExitKind,
   type StrategyContext,
 } from './strategies.js';
 import { WATCHLIST } from './watchlist.js';
@@ -62,6 +74,76 @@ const ENTRY_REASON: Record<AutoStrategy, TradeExecution['reason']> = {
   SMC: 'SMC_ENTRY',
 };
 
+/** Strategy-specific minimum cooldown parity with backtest (XS: 1h, SCALP_1H: 2h, SMC: 8h). */
+const STRATEGY_MIN_COOLDOWN_MINUTES: Record<AutoStrategy, number> = {
+  XS_FLOW: 60,
+  XS_ALPHA: 60,
+  SCALP_1H: 120,
+  SMC: 480,
+};
+
+/**
+ * Steps exits for a live position without phantom trailing stop-outs:
+ *  1. Runs `stepExit(pos, bar)` strictly ONCE per newly CLOSED post-entry 1H bar (`bar.time > pos.lastProcessedBarTime`),
+ *     updating `pos.lastProcessedBarTime` chronologically (100% backtest parity).
+ *  2. If still open, checks ONLY hard `stopLossPrice` / `takeProfitPrice` against current `livePrice`
+ *     (never replaying an unclosed bar's historical high/low against an already-ratcheted trailing stop).
+ */
+export function evaluatePositionExits(
+  pos: Position,
+  c1h: Candle[],
+  livePrice: number,
+  nowSec: number
+): ExitEvent[] {
+  const openedSec = Math.floor(new Date(pos.openedAt).getTime() / 1000);
+  const lastProcessed = pos.lastProcessedBarTime ?? 0;
+  const closedPostEntryBars = Number.isFinite(openedSec)
+    ? c1h
+        .slice(-24)
+        .filter(
+          (bar) =>
+            bar.time >= openedSec &&
+            bar.time + 3600 <= nowSec &&
+            bar.time > lastProcessed
+        )
+        .sort((a, b) => a.time - b.time)
+    : [];
+
+  const events: ExitEvent[] = [];
+  for (const bar of closedPostEntryBars) {
+    const barEvents = stepExit(pos, bar);
+    pos.lastProcessedBarTime = bar.time;
+    for (const ev of barEvents) {
+      events.push(ev);
+      if (ev.fraction >= 1) return events;
+    }
+  }
+
+  if (Number.isFinite(livePrice) && livePrice > 0) {
+    const stopKind: ExitKind =
+      pos.stopKind === 'breakeven'
+        ? 'BREAKEVEN_STOP'
+        : pos.stopKind === 'trail'
+          ? 'TRAILING_STOP'
+          : 'STOP_LOSS';
+    if (pos.side === 'SHORT') {
+      if (livePrice >= pos.stopLossPrice) {
+        events.push({ kind: stopKind, price: livePrice, fraction: 1 });
+      } else if (livePrice <= pos.takeProfitPrice) {
+        events.push({ kind: 'TAKE_PROFIT', price: livePrice, fraction: 1 });
+      }
+    } else {
+      if (livePrice <= pos.stopLossPrice) {
+        events.push({ kind: stopKind, price: livePrice, fraction: 1 });
+      } else if (livePrice >= pos.takeProfitPrice) {
+        events.push({ kind: 'TAKE_PROFIT', price: livePrice, fraction: 1 });
+      }
+    }
+  }
+
+  return events;
+}
+
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
   initialCapital: 50000,
   capitalPerStrategy: 12500,
@@ -75,7 +157,7 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   maxPositionPct: 0.25,
   surgePositionPct: 0.1,
   maxOpenPositions: 8,
-  maxStrategiesPerSymbol: 3,
+  maxStrategiesPerSymbol: 2,
   maxCryptoPositionsPerStrategy: 8,
   maxSameDirectionPerStrategy: 8,
   notificationsEnabled: true,
@@ -353,19 +435,29 @@ export class TradingEngine {
   }
 
   async runCronTick(): Promise<DeskState> {
-    await this.syncFromStorage();
-    const bt = this.state.backtest;
-    const stale =
-      !bt ||
-      bt.status !== 'done' ||
-      bt.symbolsTested !== WATCHLIST.length ||
-      Date.now() - new Date(bt.ranAt).getTime() > 12 * 60 * 60 * 1000;
-    if (stale) {
-      await this.runBacktestNow(bt?.range ?? '2y');
+    const lockToken = await acquireLock(55);
+    if (!lockToken) {
+      await this.syncFromStorage();
+      return this.state;
     }
-    await this.runCycle(false);
-    await this.persistNow();
-    return this.state;
+    try {
+      await this.syncFromStorage();
+      const bt = this.state.backtest;
+      const stale =
+        !bt ||
+        bt.status !== 'done' ||
+        (bt.watchlistCount != null && bt.watchlistCount !== WATCHLIST.length) ||
+        bt.symbolsTested < Math.floor(WATCHLIST.length * 0.85) ||
+        Date.now() - new Date(bt.ranAt).getTime() > 12 * 60 * 60 * 1000;
+      if (stale) {
+        await this.runBacktestNow(bt?.range ?? '2y');
+      }
+      await this.runCycle(false);
+      await this.persistNow();
+      return this.state;
+    } finally {
+      await releaseLock(lockToken);
+    }
   }
 
   private emit() {
@@ -850,6 +942,10 @@ export class TradingEngine {
     const realizedForR = closedNow ? pos.realizedSoFar : pnl;
     const rMultiple =
       initialRiskUsd && initialRiskUsd > 0 ? Number((realizedForR / initialRiskUsd).toFixed(2)) : undefined;
+    const openedMs = new Date(pos.openedAt).getTime();
+    const holdMinutes = Number.isFinite(openedMs)
+      ? Math.max(0, Math.round((Date.now() - openedMs) / 60_000))
+      : undefined;
 
     this.recordTrade({
       symbol: pos.symbol,
@@ -866,6 +962,7 @@ export class TradingEngine {
       realizedPnlPct: pnlPct,
       initialRiskUsd,
       rMultiple,
+      holdMinutes,
       thesis,
       brokerMode: fill.brokerMode,
     });
@@ -885,13 +982,17 @@ export class TradingEngine {
       }
       this.state.positions = this.state.positions.filter((p) => p.id !== pos.id);
       if (!this.state.cooldownUntilMap) this.state.cooldownUntilMap = {};
+      const baseCooldown = this.state.riskConfig.cooldownMinutes;
+      const minStratCooldown =
+        pos.strategy === 'MANUAL' ? baseCooldown : STRATEGY_MIN_COOLDOWN_MINUTES[pos.strategy];
+      const cooldownMinutes = Math.max(baseCooldown, minStratCooldown);
       this.state.cooldownUntilMap[`${pos.strategy}:${pos.symbol}`] =
-        Date.now() + this.state.riskConfig.cooldownMinutes * 60_000;
+        Date.now() + cooldownMinutes * 60_000;
       const rNote = rMultiple != null ? ` (${rMultiple >= 0 ? '+' : ''}${rMultiple.toFixed(2)}R)` : '';
       this.addLog(
         'executor',
         'trade',
-        `[${label}] ${action} 平倉 ${pos.symbol} (${pos.side}) [${reason}] @ $${fill.fillPrice} | 呢單總盈虧 ${roundTrip >= 0 ? '+' : ''}$${roundTrip.toFixed(2)}${rNote}`,
+        `[${label}] ${action} 平倉 ${pos.symbol} (${pos.side}) [${reason}] @ $${formatPrice(fill.fillPrice)} | 呢單總盈虧 ${roundTrip >= 0 ? '+' : ''}$${roundTrip.toFixed(2)}${rNote}`,
         pos.symbol
       );
       if (this.state.riskConfig.notificationsEnabled !== false && this.state.riskConfig.notifyOnExit !== false) {
@@ -911,7 +1012,7 @@ export class TradingEngine {
       this.addLog(
         'executor',
         'trade',
-        `[${label}] ${action} 套現 ${Math.round(fraction * 100)}% ${pos.symbol} (${pos.side}) @ $${fill.fillPrice} | ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}，止損移至保本 $${pos.stopLossPrice.toFixed(4)}`,
+        `[${label}] ${action} 套現 ${Math.round(fraction * 100)}% ${pos.symbol} (${pos.side}) @ $${formatPrice(fill.fillPrice)} | ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}，止損移至保本 $${formatPrice(pos.stopLossPrice)}`,
         pos.symbol
       );
       if (this.state.riskConfig.notificationsEnabled !== false && this.state.riskConfig.notifyOnExit !== false) {
@@ -955,10 +1056,10 @@ export class TradingEngine {
 
   private stripUnclosed(
     candles: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }>,
-    closeAfterSec: number
+    closeAfterSec: number,
+    nowSec = Math.floor(Date.now() / 1000)
   ) {
     if (candles.length < 2) return candles;
-    const nowSec = Math.floor(Date.now() / 1000);
     const last = candles[candles.length - 1];
     if (nowSec < last.time + closeAfterSec) {
       return candles.slice(0, -1);
@@ -966,14 +1067,18 @@ export class TradingEngine {
     return candles;
   }
 
-  private buildContext(m: MarketSnapshot, closedBarsOnly = false): StrategyContext | null {
+  private buildContext(
+    m: MarketSnapshot,
+    closedBarsOnly = false,
+    nowSec = Math.floor(Date.now() / 1000)
+  ): StrategyContext | null {
     const cached = getCachedCandles(m.symbol);
     const c15 = cached.c15;
-    const c1h = closedBarsOnly ? this.stripUnclosed(cached.c1h, 3600) : cached.c1h;
-    const c4h = closedBarsOnly ? this.stripUnclosed(cached.c4h, 14400) : cached.c4h;
+    const c1h = closedBarsOnly ? this.stripUnclosed(cached.c1h, 3600, nowSec) : cached.c1h;
+    const c4h = closedBarsOnly ? this.stripUnclosed(cached.c4h, 14400, nowSec) : cached.c4h;
     // Crypto 1D closes at open+86400s; US stock 1D opens 09:30 NY and closes 16:00 NY (+23400s)
     const dailyDuration = m.assetClass === 'crypto' ? 86400 : 23400;
-    const c1d = closedBarsOnly ? this.stripUnclosed(cached.c1d, dailyDuration) : cached.c1d;
+    const c1d = closedBarsOnly ? this.stripUnclosed(cached.c1d, dailyDuration, nowSec) : cached.c1d;
     if (c15.length < 40 && c1h.length < 40 && c4h.length < 20 && c1d.length < 40) return null;
     return {
       symbol: m.symbol,
@@ -998,9 +1103,6 @@ export class TradingEngine {
       this.refreshLlmFlags();
       this.refreshAlertFlags();
       const cfg = this.state.riskConfig;
-      const prevCycleSec = this.state.lastCycleAt
-        ? Math.floor(new Date(this.state.lastCycleAt).getTime() / 1000)
-        : 0;
       this.state.lastEntryBar = pruneLastEntryBar(this.state.lastEntryBar);
       this.state.cooldownUntilMap = pruneCooldownMap(this.state.cooldownUntilMap);
 
@@ -1034,7 +1136,8 @@ export class TradingEngine {
         this.emit();
         return this.state;
       }
-      const btcClosed1d = this.stripUnclosed(getCachedCandles('BTC-USD').c1d, 86400);
+      const cycleNowSec = Math.floor(Date.now() / 1000);
+      const btcClosed1d = this.stripUnclosed(getCachedCandles('BTC-USD').c1d, 86400, cycleNowSec);
       const btcMacro = btcMacroRegime(btcClosed1d);
       this.state.btcMacroBias = btcMacro;
       const btcMacroLabel = btcMacro === 'BULL' ? '多頭' : btcMacro === 'BEAR' ? '空頭' : '震盪';
@@ -1076,32 +1179,12 @@ export class TradingEngine {
       const marketMap = new Map(markets.map((m) => [m.symbol, m]));
       this.recompute(marketMap);
 
-      // 3. Exits (shared exit manager — identical rules to the backtester + intrabar 1H high/low detection)
+      // 3. Exits (shared exit manager — closed 1H bar stepping once per bar + live hard SL/TP check)
       for (const pos of [...this.state.positions]) {
         const m = marketMap.get(pos.symbol);
         if (!m || !m.marketOpen) continue; // don't fill stocks on stale after-hours prices
         const cached1h = getCachedCandles(pos.symbol)?.c1h ?? [];
-        const openedSec = Math.floor(new Date(pos.openedAt).getTime() / 1000);
-        // Only include recent 1H bars strictly opened AFTER openedAt (never trigger on pre-entry spike)
-        const postEntryBars = Number.isFinite(openedSec)
-          ? cached1h
-              .slice(-2)
-              .filter(
-                (bar) =>
-                  bar.time >= openedSec &&
-                  (prevCycleSec === 0 || bar.time + 3600 >= prevCycleSec)
-              )
-          : [];
-        const tick =
-          postEntryBars.length > 0
-            ? {
-                open: m.price,
-                high: Math.max(m.price, ...postEntryBars.map((b) => b.high)),
-                low: Math.min(m.price, ...postEntryBars.map((b) => b.low)),
-                close: m.price,
-              }
-            : { open: m.price, high: m.price, low: m.price, close: m.price };
-        const events = stepExit(pos, tick);
+        const events = evaluatePositionExits(pos, cached1h, m.price, cycleNowSec);
         let closed = false;
         for (const ev of events) {
           const thesis =
@@ -1188,10 +1271,10 @@ export class TradingEngine {
       const nowMs = Date.now();
       const btcBearConfirmed = btcMacro === 'BEAR';
 
-      // 6a. Evaluate Cross-Sectional AI Matrix across strictly CLOSED 1H candles of all 40 coins
+      // 6a. Evaluate Cross-Sectional AI Matrix across strictly CLOSED 1H candles of all coins
       const closed1hSeries = markets.map((m) => ({
         symbol: m.symbol,
-        c1h: this.stripUnclosed(getCachedCandles(m.symbol).c1h, 3600),
+        c1h: this.stripUnclosed(getCachedCandles(m.symbol).c1h, 3600, cycleNowSec),
       }));
       const xsLive = evaluateCrossSectionalLive(closed1hSeries);
       if (xsLive) {
@@ -1212,10 +1295,13 @@ export class TradingEngine {
 
       for (const m of markets) {
         m.activeSignals = [];
-        const ctx = this.buildContext(m, true);
-        // Refresh scalp UI diagnostic with real BTC macro state
+        const ctx = this.buildContext(m, true, cycleNowSec);
+        // Refresh scalp & SMC UI diagnostics on strictly closed bars with real BTC macro state
         if (ctx) {
-          m.scalp = analyzeScalp1h(ctx.c1h, ctx.c1d, m.price, btcMacro);
+          const lastClosed1hClose = ctx.c1h[ctx.c1h.length - 1]?.close ?? m.price;
+          const lastClosed4hClose = ctx.c4h[ctx.c4h.length - 1]?.close ?? m.price;
+          m.scalp = analyzeScalp1h(ctx.c1h, ctx.c1d, lastClosed1hClose, btcMacro);
+          m.smc = analyzeSmc(ctx.c4h, lastClosed4hClose);
         }
 
         let longSigCount = 0;
@@ -1246,8 +1332,11 @@ export class TradingEngine {
           for (const s of ['SCALP_1H', 'SMC'] as const) {
             const primaryClosed = s === 'SMC' ? ctx.c4h : ctx.c1h;
             const lastClosed = primaryClosed[primaryClosed.length - 1];
-            const closedClose = s === 'SMC' ? ctx.c1h[ctx.c1h.length - 1]?.close ?? lastClosed?.close : lastClosed?.close;
-            const signalBarTime = lastClosed?.time ?? 0;
+            if (!lastClosed) continue;
+            // SMC parity with backtest.ts: only evaluate within the first 1H window after a 4H bar closes
+            if (s === 'SMC' && cycleNowSec - (lastClosed.time + 14400) >= 3600) continue;
+            const closedClose = lastClosed.close;
+            const signalBarTime = lastClosed.time;
             const evalCtx: StrategyContext = {
               ...ctx,
               price: closedClose ?? ctx.price,
@@ -1311,7 +1400,7 @@ export class TradingEngine {
       );
 
       if (this.state.running && !this.state.circuitBreakerTripped) {
-        const maxStratPerSym = cfg.maxStrategiesPerSymbol ?? 3;
+        const maxStratPerSym = cfg.maxStrategiesPerSymbol ?? 2;
         const maxCryptoPerStrat = cfg.maxCryptoPositionsPerStrategy ?? cfg.maxOpenPositions;
         const maxSameDirPerStrat = cfg.maxSameDirectionPerStrategy ?? cfg.maxOpenPositions;
         let skippedSameSymbol = 0;

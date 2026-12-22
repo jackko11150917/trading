@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { FlaskConical, Layers, RefreshCw, Trophy } from 'lucide-react';
+import { FlaskConical, Layers, RefreshCw, ShieldCheck, Trophy } from 'lucide-react';
 import type { AutoStrategy, BacktestMode, BacktestRange, DeskState } from '../../shared/types';
 import { AUTO_STRATEGIES, STRATEGY_LABELS } from '../../shared/types';
 import { Sparkline } from './Charts';
@@ -77,6 +77,17 @@ export function Leaderboard({
     0
   );
   const capitalK = ((bt?.capitalPerStrategy ?? state.riskConfig.capitalPerStrategy) / 1000).toFixed(1).replace(/\.0$/, '');
+  const combined =
+    bt?.status === 'done' && effectiveMode === 'portfolio' ? bt.combinedPortfolio : undefined;
+  const combinedCalmarCls = !combined
+    ? 'text-muted'
+    : combined.returnToDd >= 3.0
+      ? 'text-emerald-strong'
+      : combined.returnToDd >= 1.5
+        ? 'text-green'
+        : combined.returnToDd >= 0.8
+          ? 'text-amber'
+          : 'text-red';
 
   return (
     <section className="panel col-12">
@@ -167,6 +178,94 @@ export function Leaderboard({
           {allQualified
             ? `（全部 ${AUTO_STRATEGIES.length} 個策略均通過 IS＋OOS 雙重驗證）。`
             : `。其餘策略${state.riskConfig.autoDisableLosers ? '已自動暫停開新倉' : '只建議繼續模擬'}。`}
+        </div>
+      )}
+
+      {combined && (
+        <div className="combined-portfolio-banner">
+          <div className="combined-portfolio-head">
+            <div className="combined-portfolio-title">
+              <ShieldCheck size={14} className="text-emerald-strong" />
+              <span>
+                {AUTO_STRATEGIES.length} 引擎合併組合 ($
+                {combined.totalCapital.toLocaleString('en-US', { maximumFractionDigits: 0 })})
+              </span>
+            </div>
+            <div className="combined-portfolio-sub mono">
+              共 {combined.trades.toLocaleString()} 筆 · 勝率 {combined.winRate}% · 跨策略分散對沖
+            </div>
+          </div>
+
+          <div className="combined-portfolio-kpis mono">
+            <div className="combined-kpi">
+              <span className="combined-kpi-label">總淨回報</span>
+              <span
+                className={`combined-kpi-val ${combined.netPnl >= 0 ? 'text-green' : 'text-red'}`}
+              >
+                {pct(combined.netPnlPct, 1)}
+                <span className="combined-kpi-sub"> / {money(combined.netPnl)}</span>
+              </span>
+            </div>
+            <div
+              className="combined-kpi combined-kpi-dd"
+              title={`跨 4 引擎合併權益曲線峰值最大回撤 -${combined.maxDrawdownPct.toFixed(2)}%，顯著分散單一策略回撤風險`}
+            >
+              <span className="combined-kpi-label">合併最大回撤</span>
+              <span className="combined-kpi-val text-red">
+                -{combined.maxDrawdownPct.toFixed(2)}%
+              </span>
+            </div>
+            <div
+              className="combined-kpi combined-kpi-calmar"
+              title={`合併組合 Calmar 比率 ${combined.returnToDd.toFixed(2)}x（淨回報 ${pct(combined.netPnlPct, 1)} ÷ 最大回撤 ${combined.maxDrawdownPct.toFixed(2)}%）`}
+            >
+              <span className="combined-kpi-label">Calmar</span>
+              <span className={`combined-kpi-val ${combinedCalmarCls}`}>
+                {combined.returnToDd.toFixed(2)}x
+              </span>
+            </div>
+            <div className="combined-kpi">
+              <span className="combined-kpi-label">組合 PF</span>
+              <span
+                className={`combined-kpi-val ${
+                  combined.profitFactor >= 1.2
+                    ? 'text-green'
+                    : combined.profitFactor >= 1
+                      ? 'text-amber'
+                      : 'text-red'
+                }`}
+              >
+                {combined.profitFactor.toFixed(2)}
+              </span>
+            </div>
+            <div
+              className="combined-kpi"
+              title={`樣本外 OOS 合併 PF ${combined.oosProfitFactor.toFixed(2)} · OOS 淨回報 ${pct(combined.oosNetPnlPct, 1)}`}
+            >
+              <span className="combined-kpi-label">OOS PF</span>
+              <span
+                className={`combined-kpi-val ${
+                  combined.oosProfitFactor >= 1.05 ? 'text-green' : 'text-red'
+                }`}
+              >
+                {combined.oosProfitFactor.toFixed(2)}
+                <span className="combined-kpi-sub"> ({pct(combined.oosNetPnlPct, 1)})</span>
+              </span>
+            </div>
+            <div
+              className="combined-kpi"
+              title={`每週約 ${(combined.tradesPerDay * 7).toFixed(1)} 筆成交 · 共 ${combined.trades.toLocaleString()} 筆`}
+            >
+              <span className="combined-kpi-label">日均交易</span>
+              <span className="combined-kpi-val">{combined.tradesPerDay.toFixed(2)}/日</span>
+            </div>
+            <div className="combined-kpi">
+              <span className="combined-kpi-label">平均持倉</span>
+              <span className="combined-kpi-val text-cyan">
+                {combined.avgHoldHours.toFixed(1)}h
+              </span>
+            </div>
+          </div>
         </div>
       )}
 

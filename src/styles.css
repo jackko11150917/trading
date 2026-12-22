@@ -1348,6 +1348,59 @@ tr.selected-row {
   border: 1px solid rgba(255, 255, 255, 0.1);
 }
 
+.trade-hold-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.hold-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(30, 41, 59, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  white-space: nowrap;
+}
+
+.hold-pill-warn {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.chart-pos-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.chart-pos-btn {
+  cursor: pointer;
+  opacity: 0.65;
+  transition: opacity 120ms ease, box-shadow 120ms ease;
+}
+
+.chart-pos-btn:hover {
+  opacity: 0.92;
+}
+
+.chart-pos-btn.active {
+  opacity: 1;
+  box-shadow: 0 0 0 1px rgba(232, 238, 246, 0.45);
+}
+
 .field input {
   background: #070a10;
   border: 1px solid var(--border-strong);
@@ -1717,6 +1770,105 @@ tr.selected-row {
   background: rgba(16, 185, 129, 0.1);
   border: 1px solid rgba(16, 185, 129, 0.35);
   color: #a7f3d0;
+}
+
+/* Combined 4-Engine Institutional Portfolio Summary Banner */
+.combined-portfolio-banner {
+  margin: 10px 14px 4px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.08) 0%, rgba(14, 22, 36, 0.92) 48%, rgba(56, 189, 248, 0.07) 100%);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  border-left: 3px solid var(--accent-emerald);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.combined-portfolio-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.combined-portfolio-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.combined-portfolio-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.combined-portfolio-kpis {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.combined-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 14px;
+  border-left: 1px solid rgba(148, 163, 184, 0.16);
+  white-space: nowrap;
+}
+
+.combined-kpi:first-child {
+  padding-left: 0;
+  border-left: none;
+}
+
+.combined-kpi-dd,
+.combined-kpi-calmar {
+  background: rgba(12, 18, 29, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 6px;
+  padding: 4px 10px;
+}
+
+.combined-kpi-dd {
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.combined-kpi-calmar {
+  border-color: rgba(52, 211, 153, 0.34);
+}
+
+.combined-kpi-label {
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.combined-kpi-val {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.combined-kpi-sub {
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.85;
 }
 
 .th-group,
@@ -2134,6 +2286,33 @@ tr.selected-row {
   .analytics-col-r {
     grid-column: span 5;
   }
+  .combined-portfolio-banner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .combined-portfolio-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .combined-kpi {
+    padding: 5px 8px;
+    border-left: none;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 6px;
+    background: rgba(10, 15, 24, 0.65);
+  }
+  .combined-kpi:first-child {
+    padding: 5px 8px;
+    border-left: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  .combined-kpi-dd {
+    border-color: rgba(239, 68, 68, 0.3);
+  }
+  .combined-kpi-calmar {
+    border-color: rgba(52, 211, 153, 0.34);
+  }
 }
 
 /* Mobile Polish (<= 768px) */
@@ -2281,6 +2460,25 @@ tr.selected-row {
   .analytics-col-split,
   .analytics-col-r {
     grid-column: span 12;
+  }
+
+  .combined-portfolio-banner {
+    margin: 8px 10px 4px;
+    padding: 9px 10px;
+  }
+
+  .combined-portfolio-title,
+  .combined-portfolio-sub {
+    white-space: normal;
+  }
+
+  .combined-portfolio-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .combined-kpi:first-child {
+    grid-column: span 2;
   }
 
   .split-pair {
